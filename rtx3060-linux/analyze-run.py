@@ -41,6 +41,10 @@ PAGER_RE = re.compile(
     r"streamed memory: (\d+) refusals? of ([0-9.]+) MB in all for the title's budget"
 )
 WAIT_BUDGET_RE = re.compile(r"opt-in per-frame wait budget.*budget_ms=(\d+)")
+PREP_PROF_RE = re.compile(
+    r"prep profile \(LARP_PREP_PROFILE\), ms/frame: ask_once=([0-9.]+) steps=([0-9.]+) "
+    r"flush_snap=([0-9.]+) tex_send=([0-9.]+) open_uses=([0-9.]+) copy_send=([0-9.]+) sparse_card=([0-9.]+)"
+)
 
 
 def parse_log(path: pathlib.Path, min_draws: int = 1000) -> dict:
@@ -58,6 +62,7 @@ def parse_log(path: pathlib.Path, min_draws: int = 1000) -> dict:
     tex_detail = None
     card_maps = None
     xid_or_removed = 0
+    prep_prof = []
 
     for i, l in enumerate(lines):
         if "card memory: streamed textures" in l:
@@ -95,6 +100,10 @@ def parse_log(path: pathlib.Path, min_draws: int = 1000) -> dict:
         if m_pg:
             pager_refusals += int(m_pg.group(1))
             pager_refused_mb += float(m_pg.group(2))
+
+        m_pp = PREP_PROF_RE.search(l)
+        if m_pp:
+            prep_prof.append([float(m_pp.group(k)) for k in range(1, 8)])
 
         m_p = PRESENTS_RE.search(l)
         if m_p:
@@ -144,6 +153,7 @@ def parse_log(path: pathlib.Path, min_draws: int = 1000) -> dict:
         "tex_detail": tex_detail or "unknown",
         "card_maps": card_maps or "unknown",
         "device_removed": xid_or_removed,
+        "prep_prof": prep_prof,
     }
 
     if gameplay:
@@ -190,6 +200,12 @@ def print_single(s: dict) -> None:
     print(f"  Tepe VRAM / RSS      : VRAM {s['vram_peak_mb']}/{s['vram_budget_mb']} MB (+{s['shared_peak_mb']} MB shared) | Process RSS {s['rss_peak_mb']} MB")
     wb = f"{s['wait_budget_ms']}ms" if s['wait_budget_ms'] is not None else "off"
     print(f"  Ayarlar              : wait_budget={wb} | {s['tex_detail']} | {s['card_maps']}")
+    if s["prep_prof"]:
+        labels = ["ask_once", "steps", "flush_snap", "tex_send", "open_uses", "copy_send", "sparse_card"]
+        meds = [statistics.median([row[i] for row in s["prep_prof"]]) for i in range(7)]
+        peaks = [max(row[i] for row in s["prep_prof"]) for i in range(7)]
+        parts = ", ".join(f"{labels[i]}={meds[i]:.2f}(max {peaks[i]:.2f})" for i in range(7))
+        print(f"  Prep alt-kırılım (ms): {parts}")
     if s["device_removed"]:
         print(f"  UYARI: {s['device_removed']} kez device-removed / 0x887A0005 görüldü!")
 

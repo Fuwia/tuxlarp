@@ -1900,6 +1900,15 @@ pub(crate) fn log_removal_context() {
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+/// Opt-in sub-phase breakdown of `SUBMISSION_US[0]` (`LARP_PREP_PROFILE=1`),
+/// in microseconds: [ask_once, steps_preludes, flush_snap, tex_send, open_uses, copy_send, sparse_card].
+static PREP_STAGES_US: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+fn prep_profile_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PREP_PROFILE").as_deref() == Ok("1"))
+}
+
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
 /// frame-rate line.
@@ -8203,21 +8212,21 @@ impl Host {
         } else {
             None
         };
-        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |b| b.queued.len());
         if total > 0 {
-            let total_bytes: u64 = pieces
-                .iter()
-                .map(|c| c.len)
-                .chain(up.iter().map(|s| s.len))
-                .chain(heap.iter().flat_map(|(q, _)| q.iter().map(|c| c.len)))
-                .sum();
-            let copy_queue_idle = !COPIES_UNSIGNALLED.load(Ordering::Relaxed)
-                && self.copy_sent.load(Ordering::Acquire)
-                    <= self.copy_waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::GRAPHICS];
+            // Discrete GPUs never inline copies; avoid scanning 10k+ entries and locking `copy_waited`.
             let can_inline = queue == crate::queues::GRAPHICS
                 && inline_small_copies(self)
-                && total_bytes <= INLINE_COPY_MAX_BYTES
-                && copy_queue_idle;
+                && pieces
+                    .iter()
+                    .map(|c| c.len)
+                    .chain(up.iter().map(|s| s.len))
+                    .chain(heap.iter().flat_map(|b| b.queued.iter().map(|c| c.len)))
+                    .sum::<u64>()
+                    <= INLINE_COPY_MAX_BYTES
+                && !COPIES_UNSIGNALLED.load(Ordering::Relaxed)
+                && self.copy_sent.load(Ordering::Acquire)
+                    <= self.copy_waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::GRAPHICS];
 
             if !pieces.is_empty() {
                 crate::sparse::send(self);
@@ -8246,12 +8255,12 @@ impl Host {
                     len: send.len,
                 });
             }
-            if let Some((ref queued, ref buffer)) = heap {
-                for q in queued {
+            if let Some(ref batch) = heap {
+                for q in &batch.queued {
                     copies.push(CopyRef {
                         class: CopyClass::Heap,
-                        to: buffer,
-                        from: &q.buffer,
+                        to: &batch.buffer,
+                        from: q.buffer(&batch.arenas),
                         offset: q.offset,
                         at: q.at,
                         len: q.len,
@@ -8282,11 +8291,11 @@ impl Host {
                 }
                 retired_shadows.push(send.copy);
             }
-            if let Some((queued, _buffer)) = heap {
-                for q in queued {
-                    if q.arena.is_none() {
+            if let Some(batch) = heap {
+                for q in batch.queued {
+                    if let crate::staging::PieceBuffer::Own(buf) = q.source {
                         retired_bytes = retired_bytes.saturating_add(q.len as usize);
-                        retired_up.push(q.buffer);
+                        retired_up.push(buf);
                     }
                 }
             }
@@ -11166,6 +11175,15 @@ impl Host {
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
+        let prep_prof = prep_profile_on();
+        let mut pmark = started;
+        let mut pstep = |idx: usize| {
+            if prep_prof {
+                let now = std::time::Instant::now();
+                PREP_STAGES_US[idx].fetch_add(now.saturating_duration_since(pmark).as_micros() as u64, Ordering::Relaxed);
+                pmark = now;
+            }
+        };
         #[cfg(feature = "diagnostics")]
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
         #[cfg(feature = "diagnostics")]
@@ -11263,6 +11281,7 @@ impl Host {
             });
         }
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
+        pstep(0); // ask_once
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]), and per run
         // the group its list is in.
@@ -11356,6 +11375,7 @@ impl Host {
             }
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
+        pstep(1); // steps + preludes + copyback::behind
         batch.flush();
         batch.refreshes.reuse();
         batch.index.reuse();
@@ -11373,6 +11393,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::SnapshotUs, snapshots.elapsed().as_micros() as u64);
         }
+        pstep(2); // flush + snapshots
         crate::vmcalls::set(crate::vmcalls::Phase::CardBefore);
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists, and a compare of what the shaders may
@@ -11393,6 +11414,7 @@ impl Host {
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission);
+        pstep(3); // texture_send
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -11424,6 +11446,7 @@ impl Host {
                 crate::bufobj::submitting(used);
             }
         }
+        pstep(4); // open_uses
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
         // Taken buffers' and buffer objects' bytes
@@ -11446,6 +11469,7 @@ impl Host {
         // submission are sent so the copy queue completes and signals
         // concurrently with sparse/card_before/Touch::of prep work.
         self.signal_copies();
+        pstep(5); // copy_send (small_and_heap_send + signal_copies)
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
@@ -11457,6 +11481,7 @@ impl Host {
             lists.push(Some(check));
         }
         self.sends_signal(&mut submitted, late);
+        pstep(6); // sparse + card_before + sends_signal
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
@@ -15208,6 +15233,14 @@ impl Meter {
                 making = crate::pipeline::making(),
                 busy = busy_text(busy),
             );
+            if prep_profile_on() && line_frames > 0.0 {
+                let s = PREP_STAGES_US.each_ref().map(|a| a.swap(0, Ordering::Relaxed) as f64 / 1000.0 / line_frames);
+                tracing::info!(
+                    "  prep profile (LARP_PREP_PROFILE), ms/frame: ask_once={:.2} steps={:.2} flush_snap={:.2} \
+                     tex_send={:.2} open_uses={:.2} copy_send={:.2} sparse_card={:.2}",
+                    s[0], s[1], s[2], s[3], s[4], s[5], s[6],
+                );
+            }
             if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
                 tracing::info!("{}", card_memory_line(groups));
             }
