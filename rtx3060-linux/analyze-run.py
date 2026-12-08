@@ -47,7 +47,7 @@ PREP_PROF_RE = re.compile(
 )
 
 
-def parse_log(path: pathlib.Path, min_draws: int = 1000) -> dict:
+def parse_log(path: pathlib.Path, min_draws: int = 1000, pure_min_draws: int = 4000) -> dict:
     raw_lines = path.read_text(errors="replace").splitlines()
     lines = [ANSI_RE.sub("", l) for l in raw_lines if "setDynamicMFGParams" not in l]
 
@@ -63,6 +63,8 @@ def parse_log(path: pathlib.Path, min_draws: int = 1000) -> dict:
     card_maps = None
     xid_or_removed = 0
     prep_prof = []
+    fg_switched_since_last = False
+    all_windows = []
 
     for i, l in enumerate(lines):
         if "card memory: streamed textures" in l:
@@ -71,6 +73,8 @@ def parse_log(path: pathlib.Path, min_draws: int = 1000) -> dict:
             card_maps = l.split("larp_gpu::host:", 1)[-1].strip()
         elif "0x887A0005" in l or "device removed" in l.lower():
             xid_or_removed += 1
+        elif "Frame Generation switched" in l or "DLSS: feature made" in l:
+            fg_switched_since_last = True
 
         m_wb = WAIT_BUDGET_RE.search(l)
         if m_wb:
@@ -107,6 +111,8 @@ def parse_log(path: pathlib.Path, min_draws: int = 1000) -> dict:
 
         m_p = PRESENTS_RE.search(l)
         if m_p:
+            fg_in_win = fg_switched_since_last
+            fg_switched_since_last = False
             fps = prep = gpu_sync = draws = busy = None
             for j in range(i + 1, min(i + 5, len(lines))):
                 m_f = FPS_RE.search(lines[j])
@@ -119,10 +125,7 @@ def parse_log(path: pathlib.Path, min_draws: int = 1000) -> dict:
                     break
             if draws is None:
                 continue
-            if draws < min_draws:
-                menu_windows += 1
-                continue
-            gameplay.append({
+            win = {
                 "frames": int(m_p.group(1)),
                 "med_ms": float(m_p.group(3)),
                 "p95_ms": float(m_p.group(4)),
@@ -134,12 +137,33 @@ def parse_log(path: pathlib.Path, min_draws: int = 1000) -> dict:
                 "gpu_sync_ms": gpu_sync,
                 "draws": draws,
                 "busy": busy,
-            })
+                "fg_switched": fg_in_win,
+            }
+            all_windows.append(win)
+            if draws < min_draws:
+                menu_windows += 1
+                continue
+            gameplay.append(win)
+
+    pure_gameplay = []
+    for idx, win in enumerate(all_windows):
+        prev_fg = idx > 0 and all_windows[idx - 1]["fg_switched"]
+        next_fg = idx + 1 < len(all_windows) and all_windows[idx + 1]["fg_switched"]
+        if win["draws"] >= pure_min_draws and not win["fg_switched"] and not prev_fg and not next_fg:
+            pure_gameplay.append(win)
+    # Fallback: if frequent menu toggles make every window adjacent to a toggle,
+    # still report draws >= pure_min_draws without an in-window FG switch.
+    pure_mode = "strict"
+    if not pure_gameplay:
+        pure_gameplay = [w for w in all_windows if w["draws"] >= pure_min_draws and not w["fg_switched"]]
+        pure_mode = "no-in-window-fg"
 
     summary = {
         "name": path.name,
         "gameplay_windows": len(gameplay),
         "menu_windows": menu_windows,
+        "pure_windows": len(pure_gameplay),
+        "pure_mode": pure_mode,
         "vram_peak_mb": vram_peaks[0],
         "vram_budget_mb": vram_peaks[1],
         "shared_peak_mb": vram_peaks[2],
@@ -178,6 +202,25 @@ def parse_log(path: pathlib.Path, min_draws: int = 1000) -> dict:
             "busy_min": min(busy_vals),
             "draws_med": statistics.median(draws_vals),
         })
+    if pure_gameplay:
+        p_fps = [w["fps"] for w in pure_gameplay]
+        p_p99 = [w["p99_ms"] for w in pure_gameplay]
+        p_max = [w["max_ms"] for w in pure_gameplay]
+        p_prep = [w["prep_ms"] for w in pure_gameplay]
+        p_busy = [w["busy"] for w in pure_gameplay]
+        p_draws = [w["draws"] for w in pure_gameplay]
+        summary.update({
+            "pure_fps_med": statistics.median(p_fps),
+            "pure_p99_med_ms": statistics.median(p_p99),
+            "pure_longest_ms": max(p_max),
+            "pure_over_100ms": sum(1 for v in p_max if v >= 100.0),
+            "pure_over_250ms": sum(1 for v in p_max if v >= 250.0),
+            "pure_prep_med_ms": statistics.median(p_prep),
+            "pure_prep_max_ms": max(p_prep),
+            "pure_busy_med": statistics.median(p_busy),
+            "pure_busy_min": min(p_busy),
+            "pure_draws_med": statistics.median(p_draws),
+        })
     return summary
 
 
@@ -195,6 +238,16 @@ def print_single(s: dict) -> None:
     print(f"  CPU preparing        : ortanca {s['prep_med_ms']:.1f} ms  (tepe {s['prep_max_ms']:.1f} ms)")
     print(f"  GPU busy             : ortanca %{s['busy_med']:.0f}  (en düşük %{s['busy_min']:.0f})")
     print(f"  Çizim/kare (ortanca) : {s['draws_med']:.0f}")
+    if s["pure_windows"] > 0:
+        tag = ">=4000 draw, FG-geçişsiz" if s["pure_mode"] == "strict" else ">=4000 draw, pencere-içi FG-geçişsiz"
+        print(
+            f"  Saf oynanış ({tag}, {s['pure_windows']} pencere): "
+            f"FPS ortanca {s['pure_fps_med']:.1f} | p99 {s['pure_p99_med_ms']:.1f} ms | "
+            f"max {s['pure_longest_ms']:.1f} ms | >100ms {s['pure_over_100ms']}/{s['pure_windows']} "
+            f"| >250ms {s['pure_over_250ms']}/{s['pure_windows']} | "
+            f"prep {s['pure_prep_med_ms']:.1f} ms (tepe {s['pure_prep_max_ms']:.1f}) | "
+            f"GPU busy %{s['pure_busy_med']:.0f} (min %{s['pure_busy_min']:.0f})"
+        )
     print(f"  Pipeline bekleme     : {s['pipe_waits']} kez >=250ms  (en uzun {s['pipe_wait_max_ms']} ms, toplam blok {s['pipe_blocked_total_ms']:.1f} ms)")
     print(f"  Streamed mem reddi   : {s['pager_refusals']} red ({s['pager_refused_mb']:.1f} MB)")
     print(f"  Tepe VRAM / RSS      : VRAM {s['vram_peak_mb']}/{s['vram_budget_mb']} MB (+{s['shared_peak_mb']} MB shared) | Process RSS {s['rss_peak_mb']} MB")

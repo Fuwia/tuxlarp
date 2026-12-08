@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# LARP rtx3060-linux (Build v3) — DLSS Balanced (1120x624 -> 1920x1080) başlatıcı
+# Yoğun kavşaklarda ekstra FPS payı isteyenler için tek komutluk alternatif.
+# Kullanım:
+#   ./rtx3060-linux/launch-balanced.sh "/yol/Grand Theft Auto VI/game/game_scarlett_master.exe"
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd -P)
+
+GAME_EXE="${1:-${GAME_EXE:-}}"
+if [[ -z "$GAME_EXE" || ! -f "$GAME_EXE" ]]; then
+    echo "Kullanım: $0 \"/yol/game_scarlett_master.exe\" [ek run.sh argümanları]" >&2
+    exit 1
+fi
+if [[ $# -ge 1 ]]; then
+    shift
+fi
+
+if [[ -z "${PROTONPATH:-}" ]]; then
+    ge17="$HOME/.local/share/Steam/compatibilitytools.d/GE-Proton11-17-x86_64"
+    if [[ -d "$ge17" ]]; then
+        export PROTONPATH="$ge17"
+    else
+        export PROTONPATH="$HOME/.local/share/Steam/compatibilitytools.d/Proton-GE Latest"
+    fi
+fi
+
+set -a
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/profile-rtx3060-16gb.env"
+set +a
+
+RUNTIME_DIR="${LARP_RUNTIME_DIR:-$REPO_ROOT}"
+if [[ -d "$RUNTIME_DIR/bin/dlss" && -z "${LARP_LINUX_DLSS_DIR:-}" ]]; then
+    export LARP_LINUX_DLSS_DIR="$RUNTIME_DIR/bin/dlss"
+fi
+
+if [[ -z "${LARP_UPSCALER_SCALE:-}" && "${LARP_KEEP_INI_MODE:-0}" != "1" ]]; then
+    if [[ -f "$HOME/.local/share/larp/data/7952987A/settings.ini" ]]; then
+        python3 "$SCRIPT_DIR/apply-rtx3060-quality-settings.py" --set-mode balanced --quiet || true
+    fi
+fi
+
+unset LARP_PIPELINE_WAIT_MS LARP_XMA_PRIORITY LARP_CARD_TIMES 2>/dev/null || true
+
+set +e
+(cd -- "$RUNTIME_DIR/linux" && ./run.sh --gpu nvidia "$@" "$GAME_EXE" -- --console series-s)
+rc=$?
+set -e
+
+if [[ -s "$HOME/.local/share/larp/play.log" ]]; then
+    echo "=== Oturum Özeti (~/.local/share/larp/play.log) ==="
+    python3 "$SCRIPT_DIR/analyze-run.py" "$HOME/.local/share/larp/play.log" || true
+fi
+exit "$rc"
