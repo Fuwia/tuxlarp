@@ -392,34 +392,6 @@ fn can_coalesce_span(
     }
 }
 
-/// Opt-in max gap (bytes) to bridge between consecutive CPU-only announcements
-/// (`LARP_HEAP_MERGE_GAP`, default 0 = zero gap-bridging).
-fn merge_gap_limit() -> u64 {
-    static LIMIT: OnceLock<u64> = OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        let v = std::env::var("LARP_HEAP_MERGE_GAP")
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0)
-            .min(4096);
-        if v > 0 {
-            tracing::info!(bytes = v, "fed graphics heap: opt-in CPU-only gap merging (LARP_HEAP_MERGE_GAP)");
-        }
-        v
-    })
-}
-
-/// Whether completely shadowed earlier copies in the same submission are pruned
-/// before `copy_send_refs` (`LARP_HEAP_PRUNE`, default ON; `0`/`off` disables).
-fn prune_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_HEAP_PRUNE")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
-    })
-}
-
 impl Feed {
     /// Appends a queued copy, coalescing with the previous entry when both
     /// come from the same staging arena and touch contiguously in both upload
@@ -450,55 +422,31 @@ impl Feed {
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
-    fn queue(
-        &mut self,
-        start: usize,
-        from: usize,
-        to: usize,
-        made: &mut Option<Made>,
-        allow_gap: bool,
-    ) -> Result<(), Want> {
+    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let at = (from - start) as u64;
         let len = (to - from) as u64;
 
-        // Fast path: extend the previous arena cut in place (no 16-byte padding
-        // gap, no extra staging cut, no COM AddRef/Release).
+        // Fast path: extend the previous arena cut in place when strictly
+        // contiguous (zero gap, no 16-byte padding break, no extra staging cut,
+        // no COM AddRef/Release).
         if let Some(prev) = self.queued.last_mut()
             && let PieceBuffer::Arena(arena) = prev.source
-            && let Some(prev_end) = prev.at.checked_add(prev.len)
-            && at >= prev_end
+            && prev.at.checked_add(prev.len) == Some(at)
+            && let Some(prev_off_end) = prev.offset.checked_add(prev.len)
+            && let Some(data) = self.staging.extend_current(arena, prev_off_end, len)
         {
-            let gap = at - prev_end;
-            let bridge = gap == 0
-                || (allow_gap
-                    && gap <= merge_gap_limit()
-                    && {
-                        let gap_from = start + prev_end as usize;
-                        outside(gap_from, from, &self.cards_own)
-                            .into_iter()
-                            .next()
-                            == Some((gap_from, from))
-                    });
-            if bridge
-                && let Some(extra) = gap.checked_add(len)
-                && let Some(prev_off_end) = prev.offset.checked_add(prev.len)
-                && let Some(data) = self.staging.extend_current(arena, prev_off_end, extra)
-            {
-                let copy_from = from - gap as usize;
-                let copy_len = to - copy_from;
-                #[cfg(feature = "diagnostics")]
-                if let Some(model) = &mut self.model {
-                    let beside = &mut model[copy_from - start..to - start];
-                    take(copy_from, beside.as_mut_ptr(), copy_len);
-                    // SAFETY: `data` is mapped upload memory of `copy_len` bytes.
-                    unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, copy_len) };
-                    prev.len += extra;
-                    return Ok(());
-                }
-                take(copy_from, data, copy_len);
-                prev.len += extra;
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut self.model {
+                let beside = &mut model[from - start..to - start];
+                take(from, beside.as_mut_ptr(), to - from);
+                // SAFETY: `data` is mapped upload memory of `to - from` bytes.
+                unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
+                prev.len += len;
                 return Ok(());
             }
+            take(from, data, to - from);
+            prev.len += len;
+            return Ok(());
         }
 
         let RawPiece { source, offset, data } = self.staging.cut_raw_from(len, made)?;
@@ -550,7 +498,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made, false) {
+        if let Err(want) = feed.queue(start, start, end, &mut made) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -777,9 +725,8 @@ pub fn written(address: usize, len: usize, event: Event) {
         if from < to {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
-            let allow_gap = matches!(event, Event::Material | Event::RecordPool | Event::WriteBack);
             for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made, allow_gap) {
+                match feed.queue(start, a, b, &mut made) {
                     Ok(()) => {
                         kept += b - a;
                         count(2 * event as usize, 1);
@@ -1883,42 +1830,6 @@ fn take_queued_pieces<T>(
     }
 }
 
-/// Removes earlier copies in `items` whose destination byte range `[at, at + len)`
-/// is completely overwritten by one or more later copies in the same batch.
-/// Preserves the exact chronological order of all remaining (visible) copies.
-fn prune_shadowed<T>(items: Vec<T>, range_of: impl Fn(&T) -> (u64, u64)) -> Vec<T> {
-    if items.len() <= 1 {
-        return items;
-    }
-    let mut covered: Vec<(u64, u64)> = Vec::with_capacity(items.len().min(512));
-    let mut kept_rev: Vec<T> = Vec::with_capacity(items.len());
-    for item in items.into_iter().rev() {
-        let (a, len) = range_of(&item);
-        if len == 0 {
-            continue;
-        }
-        let b = a.saturating_add(len);
-        // Check if `[a, b)` is completely inside a merged interval already covered by later copies.
-        let pos = covered.partition_point(|&(_, end)| end < a);
-        if pos < covered.len() && covered[pos].0 <= a && covered[pos].1 >= b {
-            continue;
-        }
-        // Merge `[a, b)` into sorted disjoint `covered`.
-        let mut na = a;
-        let mut nb = b;
-        let mut end_idx = pos;
-        while end_idx < covered.len() && covered[end_idx].0 <= nb {
-            na = na.min(covered[end_idx].0);
-            nb = nb.max(covered[end_idx].1);
-            end_idx += 1;
-        }
-        covered.splice(pos..end_idx, std::iter::once((na, nb)));
-        kept_rev.push(item);
-    }
-    kept_rev.reverse();
-    kept_rev
-}
-
 /// Drains `feed.queued`, updates `Staging` usage once per coalesced entry, and
 /// clones each referenced staging arena buffer at most once per submission.
 fn drain_batch(feed: &mut Feed, number: u64) -> Option<SendBatch> {
@@ -1943,13 +1854,10 @@ fn drain_batch(feed: &mut Feed, number: u64) -> Option<SendBatch> {
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<SendBatch> {
-    let mut batch = {
+    let batch = {
         let mut feed = feed();
         drain_batch(&mut feed, number)?
     };
-    if prune_enabled() {
-        batch.queued = prune_shadowed(batch.queued, |q| (q.at, q.len));
-    }
     if crate::cardzones::times() {
         lie(&batch.queued);
     }
@@ -2320,32 +2228,5 @@ mod tests {
             "heapfeed outside() ({ANNOUNCE} announcements, 4 cards_own ranges): old={old_outside_ms:.2} ms -> new={new_outside_ms:.2} ms ({:.2}x)",
             old_outside_ms / new_outside_ms
         );
-    }
-
-    #[test]
-    fn prune_shadowed_drops_only_fully_overwritten_earlier_copies_and_preserves_bytes() {
-        // Each item is (id, at, len, byte_val).
-        let ops: Vec<(usize, u64, u64, u8)> = vec![
-            (0, 100, 64, 1), // fully covered by (2)
-            (1, 200, 32, 2), // partially covered by (3) -> MUST stay
-            (2, 100, 64, 3), // covers (0)
-            (3, 216, 32, 4), // overlaps second half of (1)
-            (4, 300, 50, 5), // covered by union of (5) and (6)
-            (5, 300, 25, 6),
-            (6, 325, 25, 7),
-            (7, 500, 16, 8), // disjoint -> MUST stay
-        ];
-        let mut expected = vec![0u8; 600];
-        for &(_, at, len, val) in &ops {
-            expected[at as usize..(at + len) as usize].fill(val);
-        }
-        let pruned = prune_shadowed(ops, |o| (o.1, o.2));
-        let ids: Vec<usize> = pruned.iter().map(|o| o.0).collect();
-        assert_eq!(ids, vec![1, 2, 3, 5, 6, 7]);
-        let mut actual = vec![0u8; 600];
-        for &(_, at, len, val) in &pruned {
-            actual[at as usize..(at + len) as usize].fill(val);
-        }
-        assert_eq!(actual, expected);
     }
 }
