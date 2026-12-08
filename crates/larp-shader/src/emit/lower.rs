@@ -4157,6 +4157,15 @@ impl<'a> Lower<'a> {
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
         }
+        // When `self.halves` is allocated (console wave64 on a 32-lane host), reserve
+        // block 0 as a dedicated prologue block branching to `self.s.entry` (`body`), so
+        // lazy `wave_base()` can emit its `tid==0` / `lane==0` prologue into block 0
+        // without mutating `self.s.entry`, `self.cur`, or any live block id on the stack.
+        if self.halves.is_some() {
+            let body = self.s.m.new_block();
+            self.s.m.terminate(self.s.entry, Term::Br(body));
+            self.s.entry = body;
+        }
         for (n, &b) in order.iter().enumerate() {
             self.block[b] = Some(if n == 0 {
                 self.s.entry
@@ -5873,12 +5882,14 @@ impl<'a> Lower<'a> {
         if let Some(v) = self.wave_base {
             return Some(v);
         }
-        let (entry, i32t) = (self.s.entry, self.s.t.i32);
+        // Block 0 was reserved as a dedicated prologue block branching to `body` (`self.s.entry`)
+        // at the start of `Lower::run()`, so emitting the guarded prologue here never invalidates
+        // `self.s.entry`, `self.cur`, or any in-flight `at`/`c`/`e` block id on the call stack.
+        let (entry, body, i32t) = (0usize, self.s.entry, self.s.t.i32);
         let store_bb = self.s.m.new_block();
         let sync_bb = self.s.m.new_block();
         let atomic_bb = self.s.m.new_block();
         let join_bb = self.s.m.new_block();
-        let (old_body, old_term) = self.s.m.take_entry(join_bb);
 
         let lds = self.s.lds();
         let k = self.s.m.i32(slot);
@@ -5911,34 +5922,8 @@ impl<'a> Lower<'a> {
         let phi = self.s.m.phi(join_bb, i32t);
         self.s.m.set_phi(phi, vec![(old, atomic_bb), (zero, sync_bb)]);
         let base = self.s.op(join_bb, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[phi]);
-        self.s.m.append_block(join_bb, old_body, old_term);
-
-        self.s.entry = join_bb;
-        if self.cur == entry {
-            self.cur = join_bb;
-        }
-        for b in self.block.iter_mut().flatten() {
-            if *b == entry {
-                *b = join_bb;
-            }
-        }
-        for t in self.tail.iter_mut().flatten() {
-            if *t == entry {
-                *t = join_bb;
-            }
-        }
-        if let Some(span) = &mut self.span
-            && span.head == entry
-        {
-            span.head = join_bb;
-        }
-        for (_, inc) in self.counters.values_mut() {
-            for (_, blk) in inc {
-                if *blk == entry {
-                    *blk = join_bb;
-                }
-            }
-        }
+        self.s.m.terminate(join_bb, Term::Br(body));
+        self.s.m.retarget_phi_pred(body, entry, join_bb);
 
         self.s.flags |= flags::WAVE_OPS;
         self.wave_base = Some(base);
@@ -6089,8 +6074,8 @@ impl<'a> Lower<'a> {
         if let Some(v) = self.pair_extra {
             return v;
         }
-        let e = self.s.entry;
         let thread = self.console_thread();
+        let e = self.s.entry;
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(e, Bin::LShr, thread, six);
         let one = self.s.m.i32(1);

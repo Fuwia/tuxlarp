@@ -700,29 +700,17 @@ impl Module {
             .collect()
     }
 
-    /// Takes the body instructions and terminator of entry block `0` and
-    /// retargets any phi incoming references from `0` to `to`.
-    pub(crate) fn take_entry(&mut self, to: usize) -> (Vec<u32>, Option<Term>) {
-        debug_assert!(self.blocks[0].phis.is_empty());
-        let body = std::mem::take(&mut self.blocks[0].body);
-        let term = self.blocks[0].term.take();
-        for inst in &mut self.insts {
-            if let Op::Phi(inc) = &mut inst.op {
+    /// Retargets any phi incoming edge in `block` from `old_pred` to `new_pred`.
+    pub(crate) fn retarget_phi_pred(&mut self, block: usize, old_pred: usize, new_pred: usize) {
+        for &id in &self.blocks[block].phis {
+            if let Op::Phi(inc) = &mut self.insts[id as usize].op {
                 for (_, blk) in inc {
-                    if *blk == 0 {
-                        *blk = to;
+                    if *blk == old_pred {
+                        *blk = new_pred;
                     }
                 }
             }
         }
-        (body, term)
-    }
-
-    /// Appends `body` instructions and sets `term` on `block`.
-    pub(crate) fn append_block(&mut self, block: usize, body: Vec<u32>, term: Option<Term>) {
-        debug_assert!(self.blocks[block].term.is_none());
-        self.blocks[block].body.extend(body);
-        self.blocks[block].term = term;
     }
 
     pub fn md_str(&mut self, s: &str) -> Md {
