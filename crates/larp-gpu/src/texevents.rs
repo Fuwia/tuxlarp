@@ -787,6 +787,27 @@ impl Hosted {
         Hosted::make(shape, MIP_HANDLE).map(Arc::new)
     }
 
+    /// Test-only empty `Hosted` constructor (no D3D12 resource).
+    #[cfg(test)]
+    pub(crate) fn for_test(desc: D3D12_RESOURCE_DESC, title: [u32; 14]) -> Self {
+        Self {
+            desc,
+            title,
+            made: OnceLock::new(),
+            kind: MIP_HANDLE,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            early: Early::new(),
+            early_state: Default::default(),
+            rest: SHADER_READ,
+            #[cfg(feature = "diagnostics")]
+            present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+        }
+    }
+
     /// For a loaded handle's texture of `shape` (`crate::mips`): as
     /// [`Hosted::for_handle`], resting in the shader-read and copy-source
     /// states together, which a view and a copy out of it both read with
@@ -1640,12 +1661,6 @@ pub(crate) fn drawn_object(resource: crate::object::This) {
 /// copy of the record finds the entry.
 pub(crate) fn placed(view: &View) {
     let View::Placed(false, resource, desc) = view else { return };
-    // (Thousands a second while the title streams: the profile's long
-    // frames are runs of these.)
-    let _zone = larp_tracy::zone!("texture events: a view placed");
-    let _one = EVENT.lock().unwrap_or_else(|e| e.into_inner());
-    #[cfg(feature = "diagnostics")]
-    let began = std::time::Instant::now();
     let address = address(desc);
     // A mip slot's texture object before its first levels: no memory
     // (`tex_mip_slot_texture_create_unplaced` 0x14501F1A0 views GPU
@@ -1660,6 +1675,12 @@ pub(crate) fn placed(view: &View) {
     if crate::mips::is_handle(address) {
         return;
     }
+    // (Thousands a second while the title streams: the profile's long
+    // frames are runs of these.)
+    let _zone = larp_tracy::zone!("texture events: a view placed");
+    let _one = EVENT.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    let began = std::time::Instant::now();
     // A loaded texture of a resource's chunks is at a handle: a view in a
     // resource's chunk is counted (`crate::mips::arena_texture`, must be 0),
     // and served as before.

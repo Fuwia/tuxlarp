@@ -684,6 +684,47 @@ impl Module {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn block_calls(&self) -> Vec<Vec<String>> {
+        self.blocks
+            .iter()
+            .map(|b| {
+                b.body
+                    .iter()
+                    .filter_map(|&id| match &self.insts[id as usize].op {
+                        Op::Call(f, _) => Some(self.funcs[*f as usize].name.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Takes the body instructions and terminator of entry block `0` and
+    /// retargets any phi incoming references from `0` to `to`.
+    pub(crate) fn take_entry(&mut self, to: usize) -> (Vec<u32>, Option<Term>) {
+        debug_assert!(self.blocks[0].phis.is_empty());
+        let body = std::mem::take(&mut self.blocks[0].body);
+        let term = self.blocks[0].term.take();
+        for inst in &mut self.insts {
+            if let Op::Phi(inc) = &mut inst.op {
+                for (_, blk) in inc {
+                    if *blk == 0 {
+                        *blk = to;
+                    }
+                }
+            }
+        }
+        (body, term)
+    }
+
+    /// Appends `body` instructions and sets `term` on `block`.
+    pub(crate) fn append_block(&mut self, block: usize, body: Vec<u32>, term: Option<Term>) {
+        debug_assert!(self.blocks[block].term.is_none());
+        self.blocks[block].body.extend(body);
+        self.blocks[block].term = term;
+    }
+
     pub fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
         Md(self.mds.len() as u32 - 1)
