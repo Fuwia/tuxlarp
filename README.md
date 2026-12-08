@@ -31,6 +31,30 @@ Ana hedefler:
 
 ---
 
+## Hızlı Başlangıç — `Tuxlarp` (GTK4 / Libadwaita Arayüzü)
+
+Terminal ile uğraşmadan **DLSS Quality / Balanced / Performance** seçip başlatmak, resmî RC.2 DLL'lerini (**DLSS / Streamline / MFG**) + `settings.ini` profilini tek tıkla kurmak ve sistem durumunu (ReBAR, GE-Proton11-17, DLL'ler) görmek için yerleşik **`Tuxlarp`** başlatıcısını kullanabilirsiniz:
+
+```bash
+# Gerekli GTK4 + Libadwaita paketleri:
+# Arch / CachyOS: sudo pacman -S python-gobject gtk4 libadwaita
+# Fedora:         sudo dnf install python3-gobject gtk4 libadwaita
+
+./rtx3060-linux/tuxlarp
+```
+
+Uygulama menüsüne (KDE / GNOME) kısayol eklemek için:
+```bash
+./rtx3060-linux/install-desktop.sh
+```
+
+**`Tuxlarp` neler yapar?**
+- **Tek tıkla mod seçimi:** `DLSS Quality (1280×720)`, `DLSS Balanced (1120×624)` veya `DLSS Performance (960×544)` — başlatmadan önce yalnızca `upscaler_mode` güncellenir, F10 menüsü kilitlenmez.
+- **Tek tıkla Otomatik Kur / Onar:** Eksikse resmî `v1.2.6-linux-rc.2-linux-FULL.zip` paketini SHA-256 doğrulamalı indirip **DLSS (`nvngx_dlss.dll`), Streamline (`sl.interposer.dll`) ve MFG Unlocker (`winmm.dll`)** DLL'lerini yerleştirir, yerel derlenmiş Build v3 `larp.exe` + 34 güncellenmiş gölge/RT DXIL'ini üzerine koyar ve `settings.ini` profilini yedek alarak uygular.
+- **Canlı sistem kontrolü & oturum analizi:** ReBAR (BAR1), `GE-Proton11-17`, DLL ve `settings.ini` durumunu gösterir; tek tıkla 16 GB RAM/zram/NVMe çekirdek ayarını (`pkexec`) uygular ve oyun kapanınca `analyze-run.py` özetini pencere içinde basar.
+
+---
+
 ## Sıfırdan Kurulum — Adım Adım Yapılması Gerekenler
 
 Aşağıdaki 6 adımı sırayla uygulayın. Hiçbir adım kayıt dosyalarınıza veya oyun dosyalarınıza zarar vermez.
@@ -186,9 +210,11 @@ LARP_RUNTIME_DIR="/yol/larp-rc2-runtime" \
 
 | Dosya | Açıklama |
 |---|---|
+| [`rtx3060-linux/tuxlarp`](rtx3060-linux/tuxlarp) / [`tuxlarp.py`](rtx3060-linux/tuxlarp.py) | **Tuxlarp** GTK4 + Libadwaita grafik başlatıcı, tek tıkla DLL/config kurulumu ve canlı sistem kontrolü |
+| [`rtx3060-linux/install-desktop.sh`](rtx3060-linux/install-desktop.sh) | Tuxlarp için uygulama menüsü (`.desktop`) kısayolu kurucusu |
 | [`rtx3060-linux/profile-rtx3060-16gb.env`](rtx3060-linux/profile-rtx3060-16gb.env) | Doğrulanmış tüm `LARP_*` / `VKD3D_CONFIG` ortam değişkenleri |
-| [`rtx3060-linux/launch-quality.sh`](rtx3060-linux/launch-quality.sh) | Tek komutluk **DLSS Quality (`1280×720`)** başlatıcı + otomatik oturum analizi |
-| [`rtx3060-linux/launch-balanced.sh`](rtx3060-linux/launch-balanced.sh) | Tek komutluk **DLSS Balanced (`1120×624`)** başlatıcı |
-| [`rtx3060-linux/apply-rtx3060-quality-settings.py`](rtx3060-linux/apply-rtx3060-quality-settings.py) | Yedekli `settings.ini` profil aracı (`quality` / `balanced` / `restore`) |
+| [`rtx3060-linux/launch-quality.sh`](rtx3060-linux/launch-quality.sh) | Terminalden tek komutluk **DLSS Quality (`1280×720`)** başlatıcı + otomatik oturum analizi |
+| [`rtx3060-linux/launch-balanced.sh`](rtx3060-linux/launch-balanced.sh) | Terminalden tek komutluk **DLSS Balanced (`1120×624`)** başlatıcı |
+| [`rtx3060-linux/apply-rtx3060-quality-settings.py`](rtx3060-linux/apply-rtx3060-quality-settings.py) | Yedekli `settings.ini` profil aracı (`quality` / `balanced` / `performance` / `restore`) |
 | [`rtx3060-linux/linux-16gb-tune.sh`](rtx3060-linux/linux-16gb-tune.sh) | 16 GB RAM + zram + THP + NVMe geçici Linux çekirdek ayarı |
 | [`rtx3060-linux/analyze-run.py`](rtx3060-linux/analyze-run.py) | Saf oynanış / `p99` / `>100 ms` / `LARP_PREP_PROFILE` log analiz ve A/B karşılaştırma aracı |

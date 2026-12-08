@@ -54,6 +54,11 @@ PROFILES: dict[str, dict[str, str]] = {
         "upscaler_mode": "balanced",
         "volumetrics_lighting_quality": "medium",
     },
+    "performance": {
+        **COMMON_SHARP_SETTINGS,
+        "upscaler_mode": "performance",
+        "volumetrics_lighting_quality": "medium",
+    },
 }
 
 ALLOWED_MODES = ("quality", "balanced", "performance")
@@ -108,7 +113,7 @@ def update_ini(ini_path: pathlib.Path, updates: dict[str, str], dry_run: bool = 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Apply RTX 3060 DLSS Quality/Balanced settings to LARP settings.ini")
     group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--profile", choices=("quality", "balanced", "restore"), help="Full profile to apply or restore")
+    group.add_argument("--profile", choices=("quality", "balanced", "performance", "restore"), help="Full profile to apply or restore")
     group.add_argument("--set-mode", choices=ALLOWED_MODES, help="Update only upscaler_mode while keeping all other F10 tweaks")
     parser.add_argument("--ini", type=pathlib.Path, default=DEFAULT_INI, help=f"Path to settings.ini (default: {DEFAULT_INI})")
     parser.add_argument("--dry-run", action="store_true", help="Show changes without modifying settings.ini")
@@ -117,8 +122,28 @@ def main() -> int:
 
     ini_path: pathlib.Path = args.ini
     if not ini_path.exists():
-        print(f"ERROR: settings.ini not found: {ini_path}", file=sys.stderr)
-        return 1
+        if args.profile == "restore":
+            print(f"ERROR: settings.ini not found: {ini_path}", file=sys.stderr)
+            return 1
+        if args.dry_run:
+            print(f"[dry-run] Would create {ini_path} with profile={args.profile or args.set_mode}")
+            return 0
+        ini_path.parent.mkdir(parents=True, exist_ok=True)
+        updates = {"upscaler_mode": args.set_mode} if args.set_mode else PROFILES[args.profile]
+        pic_keys = {"resolution", "upscaler", "upscaler_mode", "upscaler_sharpening", "frame_generation", "frame_generator", "reflex", "antilag2", "texture_detail", "motion_blur"}
+        lines = ["[picture]"]
+        for k, v in updates.items():
+            if k in pic_keys:
+                lines.append(f"{k} = {v}")
+        lines.append("")
+        lines.append("[untested]")
+        for k, v in updates.items():
+            if k not in pic_keys:
+                lines.append(f"{k} = {v}")
+        lines.append("")
+        ini_path.write_text("\n".join(lines), encoding="utf-8")
+        print(f"Created {ini_path} with {args.profile or args.set_mode}")
+        return 0
 
     backup_path = ini_path.with_name(ini_path.name + BACKUP_SUFFIX)
 
