@@ -248,12 +248,34 @@ fn try_enter_idle_retire_gate() -> Option<IdleRetireGateGuard> {
     }
 }
 
+fn drain_ready_in_place<T>(
+    list: &mut Vec<T>,
+    keep: &mut Vec<T>,
+    done: &mut Vec<T>,
+    mut is_ready: impl FnMut(&T) -> bool,
+) {
+    if list.is_empty() || !list.iter().any(&mut is_ready) {
+        return;
+    }
+    keep.clear();
+    for item in list.drain(..) {
+        if is_ready(&item) {
+            done.push(item);
+        } else {
+            keep.push(item);
+        }
+    }
+    list.extend(keep.drain(..));
+}
+
 struct SubmitWindow {
     active: Vec<u64>,
     retired_contiguous: u64,
     retired_out_of_order: Vec<u64>,
     pending_retired: Vec<(u64, Retired)>,
     pending_release: Vec<ReleaseEntry>,
+    keep_retired: Vec<(u64, Retired)>,
+    keep_release: Vec<ReleaseEntry>,
 }
 
 impl SubmitWindow {
@@ -264,6 +286,8 @@ impl SubmitWindow {
             retired_out_of_order: Vec::new(),
             pending_retired: Vec::new(),
             pending_release: Vec::new(),
+            keep_retired: Vec::new(),
+            keep_release: Vec::new(),
         }
     }
 
@@ -291,21 +315,24 @@ impl SubmitWindow {
         let ready_retired = if self.pending_retired.is_empty() {
             Vec::new()
         } else {
-            let (ready, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_retired)
-                .into_iter()
-                .partition(|(need, _)| *need <= settled);
-            self.pending_retired = keep;
+            let mut ready = Vec::new();
+            drain_ready_in_place(
+                &mut self.pending_retired,
+                &mut self.keep_retired,
+                &mut ready,
+                |(need, _)| *need <= settled,
+            );
             ready.into_iter().map(|(_, obj)| obj).collect()
         };
-        let ready_release = if self.pending_release.is_empty() {
-            Vec::new()
-        } else {
-            let (ready, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_release)
-                .into_iter()
-                .partition(|(need, ..)| *need <= settled);
-            self.pending_release = keep;
-            ready
-        };
+        let mut ready_release = Vec::new();
+        if !self.pending_release.is_empty() {
+            drain_ready_in_place(
+                &mut self.pending_release,
+                &mut self.keep_release,
+                &mut ready_release,
+                |entry| entry.at <= settled,
+            );
+        }
         (ready_retired, ready_release)
     }
 }
@@ -475,7 +502,10 @@ fn stamp_ready_retirements(
                 ready_release
             } else {
                 let count = ready_release.len();
-                retired.extend(ready_release.into_iter().map(|(_, bytes, obj)| (stamp, bytes, obj)));
+                retired.extend(ready_release.into_iter().map(|mut entry| {
+                    entry.at = stamp;
+                    entry
+                }));
                 RETIRED_QUEUED.fetch_add(count, Ordering::SeqCst);
                 Vec::new()
             }
@@ -604,6 +634,7 @@ pub(crate) struct CopyUp {
     pub(crate) offset: u64,
     pub(crate) at: u64,
     pub(crate) len: u64,
+    pub(crate) arena: Option<usize>,
 }
 
 /// Disjoint ranges `[from, to)` of one buffer by their start, those that
@@ -1312,9 +1343,16 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
+    crate::resource::sweep_placed();
+    crate::texevents::prune_stale(crate::frame::current());
+    crate::watch::prune_journal();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    crate::texevents::trim_uploads(finished, now);
+    crate::pieces::trim_uploads(finished, now);
+    trim_host_list_spares(now);
+    crate::allocators::trim_idle(now);
 }
 
 /// Sweeps shader-visible descriptor slots whose `VIEWS` table entry has ended
@@ -1721,14 +1759,80 @@ pub(crate) fn retire<T: 'static>(object: T) {
 /// Bounded background reaper for release-only GPU objects (upload buffers,
 /// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free —
 /// never completion side effects such as `rt::Remake`.
-type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
+struct ReleaseEntry {
+    at: u64,
+    entries: usize,
+    bytes: usize,
+    #[allow(dead_code)]
+    object: Box<dyn std::any::Any + Send>,
+}
+
 static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
-/// Approximate upload bytes currently queued in `larp-reaper`; batches that
-/// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
+/// Approximate GPU/upload bytes currently queued in `larp-reaper`; batches that
+/// would push retained memory over `REAPER_BYTE_BUDGET` or queued items over
+/// `REAPER_ENTRY_BUDGET` drop excess inline.
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static REAPER_ENTRIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static REAPER_PEAK_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static REAPER_PEAK_ENTRIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static REAPER_OLDEST_AGE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REAPER_PENDING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REAPER_PENDING_TIMESTAMPS: Mutex<std::collections::VecDeque<(u64, std::time::Instant)>> =
+    Mutex::new(std::collections::VecDeque::new());
+
 const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+const REAPER_ENTRY_BUDGET: usize = 4096;
+const MIN_UNKNOWN_ENTRY_BYTES: usize = 4096;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReaperStats {
+    pub(crate) queued_entries: usize,
+    pub(crate) accounted_bytes: usize,
+    pub(crate) peak_entries: usize,
+    pub(crate) peak_bytes: usize,
+    pub(crate) oldest_age_ms: u64,
+    pub(crate) peak_oldest_age_ms: u64,
+}
+
+#[inline]
+fn reaper_entry_charge(entries: usize, bytes: usize) -> (usize, usize) {
+    let entries = entries.max(1);
+    let min_bytes = entries.saturating_mul(MIN_UNKNOWN_ENTRY_BYTES);
+    (entries, bytes.max(min_bytes))
+}
+
+#[allow(dead_code)]
+pub(crate) fn reaper_stats() -> ReaperStats {
+    let pending = REAPER_PENDING_TIMESTAMPS.lock().unwrap_or_else(|e| e.into_inner());
+    let queued_entries = REAPER_ENTRIES.load(Ordering::Acquire);
+    let accounted_bytes = REAPER_BYTES.load(Ordering::Acquire);
+    let peak_entries = REAPER_PEAK_ENTRIES.load(Ordering::Acquire).max(queued_entries);
+    let peak_bytes = REAPER_PEAK_BYTES.load(Ordering::Acquire).max(accounted_bytes);
+    let oldest_age_ms = pending
+        .iter()
+        .map(|(_, t)| t.elapsed().as_millis() as u64)
+        .max()
+        .unwrap_or(0);
+    drop(pending);
+    let peak_oldest_age_ms = REAPER_OLDEST_AGE_MS
+        .fetch_max(oldest_age_ms, Ordering::Relaxed)
+        .max(oldest_age_ms);
+    ReaperStats {
+        queued_entries,
+        accounted_bytes,
+        peak_entries,
+        peak_bytes,
+        oldest_age_ms,
+        peak_oldest_age_ms,
+    }
+}
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
+    retire_release_many(1, bytes, object);
+}
+
+pub(crate) fn retire_release_many<T: Send + 'static>(entries: usize, bytes: usize, object: T) {
+    let entries = entries.max(1);
     #[cfg(test)]
     run_retire_entry_hook();
     if let Some(_gate) = try_enter_idle_retire_gate() {
@@ -1741,7 +1845,12 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
         let last_token = REGISTERING.load(Ordering::SeqCst) & REG_TOKEN_MASK;
         if last_token > win.retired_contiguous {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            win.pending_release.push((last_token, bytes, Box::new(object)));
+            win.pending_release.push(ReleaseEntry {
+                at: last_token,
+                entries,
+                bytes,
+                object: Box::new(object),
+            });
             return;
         }
         STARTED.load(Ordering::SeqCst)
@@ -1757,7 +1866,12 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
             Some(object)
         } else {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            retired.push((started, bytes, Box::new(object)));
+            retired.push(ReleaseEntry {
+                at: started,
+                entries,
+                bytes,
+                object: Box::new(object),
+            });
             RETIRED_QUEUED.fetch_add(1, Ordering::SeqCst);
             None
         }
@@ -1768,11 +1882,80 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     }
 }
 
-fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
-    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>>> =
+struct ReaperBatch {
+    seq: u64,
+    entries: usize,
+    bytes: usize,
+    enqueued_at: std::time::Instant,
+    items: Vec<ReleaseEntry>,
+}
+
+enum EnqueueResult {
+    Queued,
+    OverBudget(Vec<ReleaseEntry>),
+    ChannelRejected(Vec<ReleaseEntry>),
+}
+
+fn reaper_try_enqueue(
+    tx: &std::sync::mpsc::SyncSender<ReaperBatch>,
+    items: Vec<ReleaseEntry>,
+    entries: usize,
+    bytes: usize,
+) -> EnqueueResult {
+    if items.is_empty() {
+        return EnqueueResult::Queued;
+    }
+    if entries > REAPER_ENTRY_BUDGET || bytes > REAPER_BYTE_BUDGET {
+        return EnqueueResult::OverBudget(items);
+    }
+    let mut pending = REAPER_PENDING_TIMESTAMPS.lock().unwrap_or_else(|e| e.into_inner());
+    let cur_entries = REAPER_ENTRIES.load(Ordering::Acquire);
+    let cur_bytes = REAPER_BYTES.load(Ordering::Acquire);
+    let Some(next_entries) = cur_entries.checked_add(entries) else {
+        return EnqueueResult::OverBudget(items);
+    };
+    let Some(next_bytes) = cur_bytes.checked_add(bytes) else {
+        return EnqueueResult::OverBudget(items);
+    };
+    if next_entries > REAPER_ENTRY_BUDGET || next_bytes > REAPER_BYTE_BUDGET {
+        return EnqueueResult::OverBudget(items);
+    }
+    let seq = REAPER_PENDING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let now = std::time::Instant::now();
+    REAPER_ENTRIES.store(next_entries, Ordering::Release);
+    REAPER_BYTES.store(next_bytes, Ordering::Release);
+    pending.push_back((seq, now));
+    match tx.try_send(ReaperBatch {
+        seq,
+        entries,
+        bytes,
+        enqueued_at: now,
+        items,
+    }) {
+        Ok(()) => {
+            REAPER_PEAK_ENTRIES.fetch_max(next_entries, Ordering::Relaxed);
+            REAPER_PEAK_BYTES.fetch_max(next_bytes, Ordering::Relaxed);
+            EnqueueResult::Queued
+        }
+        Err(
+            std::sync::mpsc::TrySendError::Full(batch)
+            | std::sync::mpsc::TrySendError::Disconnected(batch),
+        ) => {
+            if let Some(pos) = pending.iter().rposition(|&(s, _)| s == batch.seq) {
+                pending.remove(pos);
+            }
+            REAPER_BYTES.fetch_sub(batch.bytes, Ordering::AcqRel);
+            REAPER_ENTRIES.fetch_sub(batch.entries, Ordering::AcqRel);
+            EnqueueResult::ChannelRejected(batch.items)
+        }
+    }
+}
+
+fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<ReaperBatch>> {
+    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<ReaperBatch>>> =
         OnceLock::new();
     TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<ReleaseEntry>)>(64);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ReaperBatch>(64);
         std::thread::Builder::new()
             .name("larp-reaper".into())
             .spawn(move || {
@@ -1783,11 +1966,17 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
                     };
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
-                while let Ok((bytes, batch)) = rx.recv() {
-                    drop(batch);
-                    if bytes != 0 {
-                        REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+                while let Ok(batch) = rx.recv() {
+                    let ReaperBatch { seq, entries, bytes, enqueued_at, items } = batch;
+                    drop(items);
+                    let age_ms = enqueued_at.elapsed().as_millis() as u64;
+                    let mut pending = REAPER_PENDING_TIMESTAMPS.lock().unwrap_or_else(|e| e.into_inner());
+                    REAPER_OLDEST_AGE_MS.fetch_max(age_ms, Ordering::Relaxed);
+                    if let Some(pos) = pending.iter().position(|&(s, _)| s == seq) {
+                        pending.remove(pos);
                     }
+                    REAPER_BYTES.fetch_sub(bytes, Ordering::AcqRel);
+                    REAPER_ENTRIES.fetch_sub(entries, Ordering::AcqRel);
                 }
             })
             .ok()
@@ -1799,91 +1988,174 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// Drops what waited for submissions up to `finished`.
 /// `RETIRED` (which may hold completion actions like `rt::Remake`) is always
 /// dropped synchronously before returning; `RETIRED_RELEASE` (release-only COM
-/// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
-/// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
+/// uploads/textures/shadows) is handed to the bounded `larp-reaper` worker when
+/// enabled and within `REAPER_BYTE_BUDGET` and `REAPER_ENTRY_BUDGET`, falling
+/// back to inline drop for over-budget excess without stalling `relay_worker`
+/// on budgeted batches.
 fn bury(finished: u64) {
-    let done: Vec<(u64, Retired)> = {
+    thread_local! {
+        static BURY_RETIRED_SCRATCH: std::cell::RefCell<(Vec<(u64, Retired)>, Vec<(u64, Retired)>)> =
+            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        static BURY_RELEASE_SCRATCH: std::cell::RefCell<(Vec<ReleaseEntry>, Vec<ReleaseEntry>)> =
+            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    }
+    let (mut keep, mut done) = BURY_RETIRED_SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
-            Vec::new()
-        } else {
-            let (done, keep) = std::mem::take(&mut *retired)
-                .into_iter()
-                .partition(|(at, _)| *at <= finished);
-            *retired = keep;
-            if !done.is_empty() {
-                RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
-            }
-            done
-        }
-    };
-    drop(done);
-    let release_done: Vec<ReleaseEntry> = {
-        let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
-            return;
-        }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, ..)| *at <= finished);
-        *retired = keep;
+        drain_ready_in_place(&mut retired, &mut keep, &mut done, |(at, _)| *at <= finished);
         if !done.is_empty() {
             RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
         }
-        done
-    };
-    if release_done.is_empty() {
-        return;
     }
-    let batch_bytes = release_done
-        .iter()
-        .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
-    if crate::perf_flags::opt_release_held()
-        && batch_bytes <= REAPER_BYTE_BUDGET
-        && let Some(tx) = reaper_tx()
-    {
-        let prev = REAPER_BYTES.fetch_add(batch_bytes, Ordering::Relaxed);
-        if prev.saturating_add(batch_bytes) <= REAPER_BYTE_BUDGET {
-            if let Err(
-                std::sync::mpsc::TrySendError::Full((bytes, batch))
-                | std::sync::mpsc::TrySendError::Disconnected((bytes, batch)),
-            ) = tx.try_send((batch_bytes, release_done))
-            {
-                if bytes != 0 {
-                    REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
-                }
-                drop(batch);
-            }
-            return;
+    done.clear();
+    BURY_RETIRED_SCRATCH.with(|c| {
+        let mut slot = c.borrow_mut();
+        if keep.capacity() > slot.0.capacity() {
+            slot.0 = keep;
         }
-        REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
+        if done.capacity() > slot.1.capacity() {
+            slot.1 = done;
+        }
+    });
+
+    let (mut rel_keep, mut release_done) =
+        BURY_RELEASE_SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    {
+        let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+        drain_ready_in_place(&mut retired, &mut rel_keep, &mut release_done, |entry| entry.at <= finished);
+        if !release_done.is_empty() {
+            RETIRED_QUEUED.fetch_sub(release_done.len(), Ordering::SeqCst);
+        }
     }
-    drop(release_done);
+    let recycled = if release_done.is_empty() {
+        release_done
+    } else if crate::perf_flags::opt_release_held() && let Some(tx) = reaper_tx() {
+        bury_release_with(tx, release_done)
+    } else {
+        release_done.clear();
+        release_done
+    };
+    BURY_RELEASE_SCRATCH.with(|c| {
+        let mut slot = c.borrow_mut();
+        if rel_keep.capacity() > slot.0.capacity() {
+            slot.0 = rel_keep;
+        }
+        if recycled.capacity() > slot.1.capacity() {
+            slot.1 = recycled;
+        }
+    });
+}
+
+fn bury_release_with(
+    tx: &std::sync::mpsc::SyncSender<ReaperBatch>,
+    mut release_done: Vec<ReleaseEntry>,
+) -> Vec<ReleaseEntry> {
+    let mut batch_entries = 0usize;
+    let mut batch_bytes = 0usize;
+    for entry in &release_done {
+        let (e_entries, e_bytes) = reaper_entry_charge(entry.entries, entry.bytes);
+        batch_entries = batch_entries.saturating_add(e_entries);
+        batch_bytes = batch_bytes.saturating_add(e_bytes);
+    }
+    if batch_entries <= REAPER_ENTRY_BUDGET && batch_bytes <= REAPER_BYTE_BUDGET {
+        match reaper_try_enqueue(tx, release_done, batch_entries, batch_bytes) {
+            EnqueueResult::Queued => return Vec::new(),
+            EnqueueResult::ChannelRejected(mut batch) => {
+                batch.clear();
+                return batch;
+            }
+            EnqueueResult::OverBudget(returned) => {
+                release_done = returned;
+            }
+        }
+    }
+    // Partial budget admission: offload entries that fit within remaining
+    // REAPER_ENTRY_BUDGET and REAPER_BYTE_BUDGET (charging MIN_UNKNOWN_ENTRY_BYTES
+    // per unknown/zero-byte entry) so oversized eviction bursts stay strictly
+    // bounded while dropping only over-budget excess inline.
+    let mut offload = Vec::new();
+    let mut inline = Vec::new();
+    let mut rejected = Vec::new();
+    {
+        let mut pending = REAPER_PENDING_TIMESTAMPS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cur_entries = REAPER_ENTRIES.load(Ordering::Acquire);
+        let mut cur_bytes = REAPER_BYTES.load(Ordering::Acquire);
+        let mut reserved_entries = 0usize;
+        let mut reserved_bytes = 0usize;
+        for entry in release_done.drain(..) {
+            let (e_entries, e_bytes) = reaper_entry_charge(entry.entries, entry.bytes);
+            if let (Some(next_entries), Some(next_bytes)) =
+                (cur_entries.checked_add(e_entries), cur_bytes.checked_add(e_bytes))
+                && next_entries <= REAPER_ENTRY_BUDGET
+                && next_bytes <= REAPER_BYTE_BUDGET
+            {
+                cur_entries = next_entries;
+                cur_bytes = next_bytes;
+                reserved_entries = reserved_entries.saturating_add(e_entries);
+                reserved_bytes = reserved_bytes.saturating_add(e_bytes);
+                offload.push(entry);
+            } else {
+                inline.push(entry);
+            }
+        }
+        if !offload.is_empty() {
+            let seq = REAPER_PENDING_SEQ.fetch_add(1, Ordering::Relaxed);
+            let now = std::time::Instant::now();
+            REAPER_ENTRIES.store(cur_entries, Ordering::Release);
+            REAPER_BYTES.store(cur_bytes, Ordering::Release);
+            pending.push_back((seq, now));
+            match tx.try_send(ReaperBatch {
+                seq,
+                entries: reserved_entries,
+                bytes: reserved_bytes,
+                enqueued_at: now,
+                items: offload,
+            }) {
+                Ok(()) => {
+                    REAPER_PEAK_ENTRIES.fetch_max(cur_entries, Ordering::Relaxed);
+                    REAPER_PEAK_BYTES.fetch_max(cur_bytes, Ordering::Relaxed);
+                }
+                Err(
+                    std::sync::mpsc::TrySendError::Full(batch)
+                    | std::sync::mpsc::TrySendError::Disconnected(batch),
+                ) => {
+                    if let Some(pos) = pending.iter().rposition(|&(s, _)| s == batch.seq) {
+                        pending.remove(pos);
+                    }
+                    REAPER_BYTES.fetch_sub(batch.bytes, Ordering::AcqRel);
+                    REAPER_ENTRIES.fetch_sub(batch.entries, Ordering::AcqRel);
+                    rejected = batch.items;
+                }
+            }
+        }
+    }
+    drop(rejected);
+    drop(inline);
+    release_done
 }
 
 /// Immediately offloads an already-settled release-only object to `larp-reaper`
 /// when `LARP_OPT_RELEASE_HELD` is active and within budget; else drops inline.
 pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
     if crate::perf_flags::opt_release_held()
-        && bytes <= REAPER_BYTE_BUDGET
         && let Some(tx) = reaper_tx()
     {
-        let prev = REAPER_BYTES.fetch_add(bytes, Ordering::Relaxed);
-        if prev.saturating_add(bytes) <= REAPER_BYTE_BUDGET {
-            let entry: ReleaseEntry = (0, bytes, Box::new(object));
-            if let Err(
-                std::sync::mpsc::TrySendError::Full((b, batch))
-                | std::sync::mpsc::TrySendError::Disconnected((b, batch)),
-            ) = tx.try_send((bytes, vec![entry]))
-            {
-                if b != 0 {
-                    REAPER_BYTES.fetch_sub(b, Ordering::Relaxed);
+        let (entries, charged_bytes) = reaper_entry_charge(1, bytes);
+        if entries <= REAPER_ENTRY_BUDGET && charged_bytes <= REAPER_BYTE_BUDGET {
+            let entry = ReleaseEntry {
+                at: 0,
+                entries,
+                bytes,
+                object: Box::new(object),
+            };
+            match reaper_try_enqueue(tx, vec![entry], entries, charged_bytes) {
+                EnqueueResult::Queued => return,
+                EnqueueResult::OverBudget(mut v) | EnqueueResult::ChannelRejected(mut v) => {
+                    drop(v.pop());
+                    return;
                 }
-                drop(batch);
             }
-            return;
         }
-        REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
     }
     drop(object);
 }
@@ -3928,14 +4200,10 @@ pub(crate) struct HostList {
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: Mutex<std::collections::BTreeSet<String>>,
-    /// The work its indirect executions may still do (`indirect`): a
-    /// shader-writable word, zeroed when the list is submitted, and after
-    /// it what the clamp notes about mesh records. In memory the CPU maps.
-    budget: OnceLock<Option<(ID3D12Resource, usize)>>,
-    /// The same words in the card's own memory ([`card_budget`]), which the
-    /// clamp uses instead when there is one: zeroed in the list before its
-    /// first clamp, its notes copied to `budget` when the list closes.
-    card_budget: OnceLock<Option<ID3D12Resource>>,
+    /// The work its indirect executions may still do (`indirect`): mapped
+    /// host words (`mapped`) and optional device-local mirror (`card`),
+    /// returned to [`SPARE_BUDGET`] in [`HostList::clear`].
+    budget: Mutex<Option<BudgetBuffers>>,
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
@@ -4723,9 +4991,9 @@ fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bo
 }
 
 /// Things of some sizes that nothing holds now, kept for whoever next asks
-/// for one of the same size.
+/// for one of the same (or fitting) size, with the return timestamp for idle trimming.
 struct Spare<T> {
-    kept: Vec<(T, u64)>,
+    kept: Vec<(T, u64, u64)>,
     bytes: u64,
 }
 
@@ -4736,25 +5004,124 @@ impl<T> Spare<T> {
 
     /// A kept thing of `size` bytes, the one given last.
     fn take(&mut self, size: u64) -> Option<T> {
-        let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
+        let at = self.kept.iter().rposition(|(_, s, _)| *s == size)?;
         self.bytes -= size;
         Some(self.kept.remove(at).0)
     }
 
+    /// A kept thing fitting `[needed, max_bytes * 2]` (prefers exact `max_bytes`,
+    /// else smallest size >= `needed` within `2x max_bytes`), returning `(item, cap)`.
+    fn take_bucket(&mut self, needed: u64, max_bytes: u64) -> Option<(T, u64)> {
+        if let Some(at) = self.kept.iter().rposition(|(_, s, _)| *s == max_bytes) {
+            let (item, size, _) = self.kept.remove(at);
+            self.bytes -= size;
+            return Some((item, size));
+        }
+        let limit = max_bytes.saturating_mul(2);
+        let at = self
+            .kept
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, s, _))| *s >= needed && *s <= limit)
+            .min_by_key(|(i, (_, s, _))| (*s, usize::MAX - *i))
+            .map(|(i, _)| i)?;
+        let (item, size, _) = self.kept.remove(at);
+        self.bytes -= size;
+        Some((item, size))
+    }
+
+    /// Most recently returned item regardless of size.
+    fn take_any(&mut self) -> Option<T> {
+        let (item, size, _) = self.kept.pop()?;
+        self.bytes -= size;
+        Some(item)
+    }
+
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
     /// `most`: then it comes back.
-    fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
-        if self.bytes + size > most {
+    fn give(&mut self, thing: T, size: u64, most: u64, now_ms: u64) -> Option<T> {
+        if self.bytes.saturating_add(size) > most {
             return Some(thing);
         }
         self.bytes += size;
-        self.kept.push((thing, size));
+        self.kept.push((thing, size, now_ms));
         None
+    }
+
+    /// Drains items idle for at least `idle_ms`, returning them to drop outside the lock.
+    fn trim_idle(&mut self, now_ms: u64, idle_ms: u64) -> Vec<T> {
+        let mut trimmed = Vec::new();
+        let mut keep = 0usize;
+        for i in 0..self.kept.len() {
+            if now_ms.saturating_sub(self.kept[i].2) >= idle_ms {
+                continue;
+            }
+            if keep != i {
+                self.kept.swap(keep, i);
+            }
+            keep += 1;
+        }
+        if keep < self.kept.len() {
+            for (item, size, _) in self.kept.drain(keep..) {
+                self.bytes -= size;
+                trimmed.push(item);
+            }
+        }
+        trimmed
     }
 }
 
+struct BudgetBuffers {
+    mapped: (ID3D12Resource, usize),
+    card: Option<ID3D12Resource>,
+}
+
+// SAFETY: D3D12 resources are free-threaded; `mapped.1` is accessed only by
+// the list holding this pair while idle/recording/after completion.
+unsafe impl Send for BudgetBuffers {}
+
+fn budget_pair_bytes(pair: &BudgetBuffers) -> u64 {
+    if pair.card.is_some() { 128 << 10 } else { 64 << 10 }
+}
+
+fn indirect_bucket(bytes: u64) -> u64 {
+    let needed = bytes.max(64 << 10);
+    if needed <= (16 << 20) {
+        needed.next_power_of_two()
+    } else {
+        needed.next_multiple_of(64 << 10)
+    }
+}
+
+const SPARE_BUDGET_MOST: u64 = 16 << 20;
+const SPARE_CARD_CONSTANTS_MOST: u64 = 64 << 20;
+const SPARE_INDIRECT_MOST: u64 = 32 << 20;
+const HOST_LIST_SPARE_IDLE_MS: u64 = 10_000;
+
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+/// Idle indirect budget pairs returned by `HostList::clear`.
+static SPARE_BUDGET: Mutex<Spare<BudgetBuffers>> = Mutex::new(Spare::new());
+/// Idle 1 MiB card constant buffers returned by `HostList::clear`.
+static SPARE_CARD_CONSTANTS: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
+/// Idle indirect argument scratch buffers returned by `HostList::clear`.
+static SPARE_INDIRECT: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
+
+fn trim_host_list_spares(now_ms: u64) {
+    let dropped_budget = SPARE_BUDGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .trim_idle(now_ms, HOST_LIST_SPARE_IDLE_MS);
+    let dropped_constants = SPARE_CARD_CONSTANTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .trim_idle(now_ms, HOST_LIST_SPARE_IDLE_MS);
+    let dropped_indirect = SPARE_INDIRECT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .trim_idle(now_ms, HOST_LIST_SPARE_IDLE_MS);
+    drop((dropped_budget, dropped_constants, dropped_indirect));
+}
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
@@ -4786,11 +5153,12 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     if chunks.is_empty() {
         return;
     }
+    let now = now_ms();
     let mut freed = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
+            match spare.give(chunk, size, SPARE_MOST, now) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);
@@ -5489,6 +5857,17 @@ impl<K, S: Default> Reuse for std::collections::HashSet<K, S> {
     fn reuse(&mut self) {
         if self.capacity().saturating_mul(std::mem::size_of::<K>()) > KEEP_BYTES {
             *self = Self::default();
+        } else {
+            self.clear();
+        }
+    }
+}
+
+impl<T> Reuse for std::collections::BTreeSet<T> {
+    fn reuse(&mut self) {
+        let limit = KEEP_BYTES / std::mem::size_of::<T>().max(1);
+        if self.len() > limit {
+            *self = Self::new();
         } else {
             self.clear();
         }
@@ -8489,8 +8868,7 @@ impl Host {
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None, None]),
                 pipelines: Mutex::default(),
-                budget: OnceLock::new(),
-                card_budget: OnceLock::new(),
+                budget: Mutex::default(),
                 indirect_args: Mutex::default(),
                 card_constants: Mutex::default(),
                 card_reads: Mutex::default(),
@@ -8560,14 +8938,27 @@ impl Host {
     /// it is closed and sent.
     fn small_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
+        let mut dropped_leases = Vec::new();
+        let mut dropped_held = Vec::new();
         let kept = {
             let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back.
-            for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                *lease = None;
+            // Those whose submission has finished give their allocators back
+            // and drop held shadows outside `SMALL_LISTS`.
+            for (_, lease, _, held) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
+                if let Some(l) = lease.take() {
+                    dropped_leases.push(l);
+                }
+                if !held.is_empty() {
+                    if dropped_held.is_empty() {
+                        dropped_held = std::mem::take(held);
+                    } else {
+                        dropped_held.append(held);
+                    }
+                }
             }
             pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
         };
+        drop((dropped_leases, dropped_held));
         let list = match kept {
             Some(list) => list,
             None => self.closed_list(crate::allocators::DIRECT)?,
@@ -8637,9 +9028,10 @@ impl Host {
     /// clones and batched retirement. Returns any readback-object uploads
     /// (`owned`) for the caller to submit on the GRAPHICS queue in their
     /// original position after `texture_send` ([`Host::send_readback_owned`]).
-    fn small_and_heap_send(&self, number: u64, queue: usize) -> Vec<crate::shadow::OwnedSend> {
+    fn small_and_heap_send(&self, number: u64, queue: usize) -> (Vec<crate::shadow::OwnedSend>, bool) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
-        let pieces = crate::pieces::take();
+        let zeros = crate::ownedslab::take_zeros();
+        let pieces = crate::pieces::take(number);
         let owned_all = if crate::shadow::owned_sends_waiting() {
             crate::shadow::owned_sends(number)
         } else {
@@ -8653,8 +9045,9 @@ impl Host {
         } else {
             None
         };
+        let zero_count = zeros.as_ref().map_or(0, |(_, items)| items.len());
         let up_copies: usize = up.iter().map(|send| send.spans.copy_count()).sum();
-        let total = pieces.len() + up_copies + heap.as_ref().map_or(0, |b| b.queued.len());
+        let total = zero_count + pieces.len() + up_copies + heap.as_ref().map_or(0, |b| b.queued.len());
         if total > 0 {
             // Discrete GPUs never inline copies; avoid scanning 10k+ entries and locking `copy_waited`.
             let can_inline = queue == crate::queues::GRAPHICS
@@ -8677,6 +9070,18 @@ impl Host {
                 }
             }
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
+            if let Some((zero_src, ref zero_items)) = zeros {
+                for (dst, at, len) in zero_items {
+                    copies.push(CopyRef {
+                        class: CopyClass::Taken,
+                        to: dst,
+                        from: zero_src,
+                        offset: 0,
+                        at: *at,
+                        len: *len,
+                    });
+                }
+            }
             for c in &pieces {
                 copies.push(CopyRef {
                     class: c.class,
@@ -8723,10 +9128,20 @@ impl Host {
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
             }
-            let mut retired_bytes: usize = pieces
-                .iter()
-                .fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
+            let mut retired_bytes: usize = 0;
             let mut retired_up: Vec<ID3D12Resource> = Vec::new();
+            for c in pieces {
+                if c.arena.is_none() {
+                    retired_bytes = retired_bytes.saturating_add(c.len as usize);
+                    retired_up.push(c.from);
+                }
+                retired_up.push(c.to);
+            }
+            if let Some((_, zero_items)) = zeros {
+                for (dst, ..) in zero_items {
+                    retired_up.push(dst);
+                }
+            }
             let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> =
                 Vec::with_capacity(up.len());
             for send in up {
@@ -8744,25 +9159,45 @@ impl Host {
                     }
                 }
             }
-            if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
-                retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
+            if !retired_up.is_empty() || !retired_shadows.is_empty() {
+                retire_release_many(
+                    retired_up.len() + retired_shadows.len(),
+                    retired_bytes,
+                    (retired_up, retired_shadows),
+                );
             }
         }
-        owned
+        (owned, zero_count > 0)
     }
 
     /// Sends non-readback taken-buffer/buffer-object uploads on the COPY queue
     /// and returns any pending readback-object uploads for
     /// [`Host::send_readback_owned`].
-    fn small_send(&self, number: u64) -> Vec<crate::shadow::OwnedSend> {
+    fn small_send(&self, number: u64) -> (Vec<crate::shadow::OwnedSend>, bool) {
         let _zone = larp_tracy::zone!("small_send");
+        let zeros = crate::ownedslab::take_zeros();
         let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
-        if owned.is_empty() {
-            return Vec::new();
+        if owned.is_empty() && zeros.is_none() {
+            return (Vec::new(), false);
         }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
-        if !up.is_empty() {
-            let mut copies: Vec<CopyUp> = Vec::with_capacity(up.iter().map(|send| send.spans.copy_count()).sum());
+        let zero_count = zeros.as_ref().map_or(0, |(_, items)| items.len());
+        let up_copies: usize = up.iter().map(|send| send.spans.copy_count()).sum();
+        if zero_count > 0 || !up.is_empty() {
+            let mut copies: Vec<CopyUp> = Vec::with_capacity(zero_count + up_copies);
+            if let Some((zero_src, ref zero_items)) = zeros {
+                for (dst, at, len) in zero_items {
+                    copies.push(CopyUp {
+                        class: CopyClass::Taken,
+                        to: dst.clone(),
+                        from: zero_src.clone(),
+                        offset: 0,
+                        at: *at,
+                        len: *len,
+                        arena: None,
+                    });
+                }
+            }
             for send in &up {
                 let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
                 send.spans.for_each(|at, offset, len| {
@@ -8773,30 +9208,57 @@ impl Host {
                         offset,
                         at,
                         len,
+                        arena: None,
                     });
                 });
             }
             self.copy_send(number, &copies);
+            if let Some((_, zero_items)) = zeros {
+                let retired_zeros: Vec<ID3D12Resource> = zero_items.into_iter().map(|(dst, ..)| dst).collect();
+                if !retired_zeros.is_empty() {
+                    retire_release_many(retired_zeros.len(), 0, retired_zeros);
+                }
+            }
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
             // and the upload buffers of their own (an arena's piece is kept
             // by its arena until then).
+            let mut retired_bytes: usize = 0;
+            let mut retired_up: Vec<ID3D12Resource> = Vec::new();
+            let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(up.len());
             for send in up {
                 if send.own_buffer() {
-                    retire(send.upload);
+                    retired_bytes = retired_bytes.saturating_add(send.spans.total_len() as usize);
+                    retired_up.push(send.upload);
                 }
-                retire(send.copy);
+                retired_shadows.push(send.copy);
+            }
+            if !retired_up.is_empty() || !retired_shadows.is_empty() {
+                retire_release_many(
+                    retired_up.len() + retired_shadows.len(),
+                    retired_bytes,
+                    (retired_up, retired_shadows),
+                );
             }
         }
-        owned
+        (owned, zero_count > 0)
     }
 
     /// Submits pending readback-object uploads on the GRAPHICS queue behind
     /// prior compute flights and after `texture_send`, preserving graphics
     /// queue ordering relative to mip/texture uploads.
-    fn send_readback_owned(&self, number: u64, owned: Vec<crate::shadow::OwnedSend>, batch: Option<&mut PreGraphics>) {
+    fn send_readback_owned(
+        &self,
+        number: u64,
+        owned: Vec<crate::shadow::OwnedSend>,
+        zeros_sent: bool,
+        batch: Option<&mut PreGraphics>,
+    ) {
         if owned.is_empty() {
             return;
+        }
+        if zeros_sent {
+            self.behind_copies(crate::queues::GRAPHICS);
         }
         self.graphics_send(crate::queues::SEND_READBACK, |t| {
             owned
@@ -8850,7 +9312,7 @@ impl Host {
             held.push(send.copy);
         }
         if !retired_up.is_empty() {
-            retire_release(retired_bytes, retired_up);
+            retire_release_many(retired_up.len(), retired_bytes, retired_up);
         }
         keep_small(number, (lease, list), held);
     }
@@ -9140,7 +9602,7 @@ impl Host {
     /// queue goes behind them ([`Host::copies_behind_tiles`]).
     fn pieces_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("pieces_send");
-        let copies = crate::pieces::take();
+        let copies = crate::pieces::take(number);
         if copies.is_empty() {
             return;
         }
@@ -9149,16 +9611,19 @@ impl Host {
         self.copy_send(number, &copies);
         crate::pieces::sent(&copies);
         // Until this submission has finished (it is counted started), whose
-        // queue runs behind the copies: the upload memory, and the buffer
-        // written (a piece's own buffer is let go when its piece's release
-        // has settled, which can be before the copy has run).
-        if crate::perf_flags::opt_copy_batch() {
-            retire(copies);
-        } else {
-            for c in copies {
-                retire(c.from);
-                retire(c.to);
+        // queue runs behind the copies: own upload buffers and the buffer
+        // written (arena pieces are kept by Staging until `number` finishes).
+        let mut own = Vec::with_capacity(copies.len() * 2);
+        let mut retired_bytes: usize = 0;
+        for c in copies {
+            if c.arena.is_none() {
+                retired_bytes = retired_bytes.saturating_add(c.len as usize);
+                own.push(c.from);
             }
+            own.push(c.to);
+        }
+        if !own.is_empty() {
+            retire_release_many(own.len(), retired_bytes, own);
         }
     }
 
@@ -9319,10 +9784,21 @@ impl Host {
             }
         }
         // Until this submission has finished (it is counted started).
+        let mut sent_arenas = Vec::new();
+        let mut retired_buffers = Vec::new();
+        let mut retired_bytes: usize = 0;
         for upload in drained.uploads {
-            if let Some(buffer) = upload.buffer() {
-                retire(buffer);
+            let (arena, buf) = upload.into_arena_or_buffer();
+            if let Some(arena) = arena {
+                sent_arenas.push(arena);
+            } else if let Some((buffer, bytes)) = buf {
+                retired_bytes = retired_bytes.saturating_add(bytes);
+                retired_buffers.push(buffer);
             }
+        }
+        crate::texevents::sent_uploads(number, &sent_arenas);
+        if !retired_buffers.is_empty() {
+            retire_release_many(retired_buffers.len(), retired_bytes, retired_buffers);
         }
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
@@ -9378,11 +9854,17 @@ impl Host {
         let mut seen: Vec<Seen> = Vec::new();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
+        let mut arenas = Vec::new();
         let mut op_indices: Vec<Option<(usize, Option<usize>)>> = Vec::with_capacity(ops.len());
         for op in &ops {
             match op {
-                Op::Upload { into, buffer, .. } => {
-                    buffers.push(buffer.clone());
+                Op::Upload { into, buffer, arena, .. } => {
+                    if arena.is_none() {
+                        buffers.push(buffer.clone());
+                    }
+                    if let Some(a) = arena {
+                        arenas.push(*a);
+                    }
                     let idx = find(&mut seen, into);
                     if let Some(i) = idx && seen[i].first.is_none() {
                         seen[i].first = Some(D3D12_RESOURCE_STATE_COPY_DEST);
@@ -9528,8 +10010,9 @@ impl Host {
             crate::mips::sent(*handle);
         }
         // Until this submission has finished (it is counted started).
-        for buffer in buffers {
-            retire(buffer);
+        crate::texevents::sent_uploads(number, &arenas);
+        if !buffers.is_empty() {
+            retire_release_many(buffers.len(), 0, buffers);
         }
         drop(seen);
         drop(ops);
@@ -9550,7 +10033,7 @@ impl Host {
     /// copies every upload in event order, and takes it back.
     fn object_send(&self, number: u64, batch: Option<&mut PreGraphics>) {
         let _zone = larp_tracy::zone!("object_send");
-        let uploads = crate::texevents::take_objects();
+        let uploads = crate::texevents::take_objects(number);
         if uploads.is_empty() {
             return;
         }
@@ -9612,9 +10095,20 @@ impl Host {
         }
         keep_small(number, (lease, list), Vec::new());
         // Until this submission has finished (it is counted started).
+        let mut retired_own: Vec<ID3D12Resource> = Vec::new();
+        let mut retired_hosts = Vec::with_capacity(uploads.len());
+        let mut bytes: usize = 0;
         for u in uploads {
-            retire(u.buffer);
-            retire(u.host);
+            if std::sync::Arc::strong_count(&u.host) == 1 {
+                bytes = bytes.saturating_add(usize::try_from(u.host.bytes()).unwrap_or(usize::MAX));
+            }
+            if u.arena.is_none() {
+                retired_own.push(u.buffer);
+            }
+            retired_hosts.push(u.host);
+        }
+        if !retired_own.is_empty() || !retired_hosts.is_empty() {
+            retire_release_many(retired_own.len() + retired_hosts.len(), bytes, (retired_own, retired_hosts));
         }
     }
 
@@ -12020,17 +12514,17 @@ impl Host {
         // `card_before`, and `Touch::of`. Any GRAPHICS-queue readback uploads
         // are returned and submitted after `texture_send` so mip/texture
         // uploads keep their original graphics-queue ordering.
-        let readback_owned = if crate::perf_flags::opt_copy_batch() {
+        let (readback_owned, zeros_sent) = if crate::perf_flags::opt_copy_batch() {
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
             self.small_and_heap_send(this_submission, queue)
         } else {
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
             self.pieces_send(this_submission);
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
-            let readback_owned = if crate::shadow::owned_sends_waiting() {
+            let readback = if crate::shadow::owned_sends_waiting() || crate::ownedslab::has_zeros() {
                 self.small_send(this_submission)
             } else {
-                Vec::new()
+                (Vec::new(), false)
             };
             // The fed heap's copies (`crate::heapfeed`), whichever threads
             // queued them: to the copy queue, and this submission's lists behind
@@ -12038,7 +12532,7 @@ impl Host {
             if crate::heapfeed::queued() {
                 crate::heapfeed::send(self, this_submission);
             }
-            readback_owned
+            readback
         };
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
@@ -12053,7 +12547,7 @@ impl Host {
         // preserving their original ordering relative to mip/texture uploads.
         if !readback_owned.is_empty() {
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
-            self.send_readback_owned(this_submission, readback_owned, Some(&mut pre));
+            self.send_readback_owned(this_submission, readback_owned, zeros_sent, Some(&mut pre));
         }
         pstep(3); // texture_send (+ deferred readback_owned)
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
@@ -12640,6 +13134,70 @@ impl Host {
     }
 }
 
+/// Harvests the 10 telemetry `u32` words from a list's mapped `budget` buffer
+/// and zeros any non-zero words before returning it to [`SPARE_BUDGET`].
+///
+/// # Safety
+/// `data` must point to at least 40 bytes (10 `u32`s) of mapped memory that no
+/// in-flight GPU work is reading or writing.
+unsafe fn harvest_and_zero_budget(data: usize) {
+    let words = data as *mut u32;
+    let mut raw = [0u32; 10];
+    let mut any_nonzero = false;
+    for (k, slot) in raw.iter_mut().enumerate() {
+        // SAFETY: caller guarantees `words` has 10 valid `u32` words.
+        let v = unsafe { words.add(k).read_volatile() };
+        *slot = v;
+        any_nonzero |= v != 0;
+    }
+    if !any_nonzero {
+        return;
+    }
+    let spent = u64::from(raw[0]);
+    let largest = u64::from(raw[1]);
+    let all = u64::from(raw[2]);
+    if largest != 0 {
+        MESH_GROUPS[0].fetch_max(largest, Ordering::Relaxed);
+    }
+    if all != 0 {
+        MESH_GROUPS[1].fetch_add(all, Ordering::Relaxed);
+    }
+    if spent != 0 {
+        BUDGET_SPENT[0].fetch_max(spent, Ordering::Relaxed);
+        if spent >= 1 << 27 {
+            BUDGET_SPENT[1].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    for (k, note) in CLAMP_NOTES.iter().enumerate() {
+        let v = u64::from(raw[5 + k]);
+        if v != 0 {
+            note.fetch_add(v, Ordering::Relaxed);
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        let asked = &crate::indirect::EXEMPT_ASKED;
+        let w7 = u64::from(raw[7]);
+        let w8 = u64::from(raw[8]);
+        let w9 = u64::from(raw[9]);
+        if w7 != 0 {
+            asked[0].fetch_add(w7, Ordering::Relaxed);
+        }
+        if w8 != 0 {
+            asked[1].fetch_max(w8, Ordering::Relaxed);
+        }
+        if w9 != 0 {
+            asked[2].fetch_max(w9, Ordering::Relaxed);
+        }
+    }
+    for (k, &v) in raw.iter().enumerate() {
+        if v != 0 {
+            // SAFETY: caller guarantees `words` has 10 valid `u32` words.
+            unsafe { words.add(k).write_volatile(0) };
+        }
+    }
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -12843,24 +13401,47 @@ impl HostList {
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         self.zones.reset();
-        self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.named.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        self.away.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
-        self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.twins.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.pass_state.store(false, Ordering::Relaxed);
-        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
-        if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            // Every submission of the list has run: the buffer is free, and
-            // in the common state again.
-            (c.1, c.2) = (0, false);
+        let now = now_ms();
+        if let Some(pair) = self.budget.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            // SAFETY: every submission of the list has finished; `mapped.1`
+            // points to a 256-byte mapped shared buffer.
+            unsafe { harvest_and_zero_budget(pair.mapped.1) };
+            let bytes = budget_pair_bytes(&pair);
+            let excess = SPARE_BUDGET
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .give(pair, bytes, SPARE_BUDGET_MOST, now);
+            drop(excess);
         }
-        self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if let Some((buffer, _, _)) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            // Every submission of the list has run: the buffer is free and
+            // back in COMMON.
+            let excess = SPARE_CARD_CONSTANTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .give(buffer, 1 << 20, SPARE_CARD_CONSTANTS_MOST, now);
+            drop(excess);
+        }
+        if let Some((buffer, cap)) = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let excess = SPARE_INDIRECT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .give(buffer, cap, SPARE_INDIRECT_MOST, now);
+            drop(excess);
+        }
+        self.notes.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.pix_depth.store(0, Ordering::Relaxed);
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
@@ -12968,12 +13549,36 @@ impl HostList {
     /// submission ([`HostList::layouts_submitted`]); the list names the
     /// texture for the order between the host queues ([`Touch`]), as
     /// written where the entry says so.
+    #[allow(dead_code)]
     pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
         }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
+    }
+
+    /// Batched [`Self::stated`]: notes all barriers from a single `title_groups`
+    /// call while acquiring each host list mutex once.
+    pub(crate) fn stated_many<'a>(
+        &self,
+        items: impl Iterator<Item = (&'a std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32, bool)> + Clone,
+    ) {
+        {
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            for (copy, _, _, written) in items.clone() {
+                named
+                    .entry(std::sync::Arc::as_ptr(copy) as usize)
+                    .or_insert_with(|| Named::of(copy))
+                    .write |= written;
+            }
+        }
+        {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            for (copy, sub, layout, _) in items {
+                entries.push((copy.clone(), sub, layout));
+            }
+        }
     }
 
     /// The list is submitted, in the title's order: its textures are in
@@ -13486,8 +14091,15 @@ impl HostList {
         let room = len.next_multiple_of(256);
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         if c.is_none() {
-            let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
-            name(&buffer, || "list constants on the card".into());
+            let buffer = SPARE_CARD_CONSTANTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(SIZE)
+                .or_else(|| {
+                    let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
+                    name(&buffer, || "list constants on the card".into());
+                    Some(buffer)
+                })?;
             *c = Some((buffer, 0, false));
         }
         let (buffer, used, readable) = c.as_mut()?;
@@ -13851,61 +14463,52 @@ impl HostList {
         scratch.chunks.iter().map(|c| c.1).sum()
     }
 
-    /// The host address of the list's indirect-work budget, zeroed at each
-    /// submission of the list from the first use after a reset on.
+    /// The host address of the list's indirect-work budget, returned pre-zeroed
+    /// from [`SPARE_BUDGET`] (or newly created) and harvested/zeroed back into
+    /// [`SPARE_BUDGET`] in [`HostList::clear`].
     pub(crate) fn budget(&self) -> Option<u64> {
-        let (buffer, data) = self
-            .budget
-            .get_or_init(|| {
-                let (b, d) = host()?.shared_buffer(Pool::Bind, 256)?;
-                Some((b, d as usize))
-            })
-            .as_ref()?;
-        let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
+        let (gpu, card) = {
+            let mut slot = self.budget.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                drop(slot);
+                let pair = if let Some(mut p) = SPARE_BUDGET.lock().unwrap_or_else(|e| e.into_inner()).take_any() {
+                    if p.card.is_none() {
+                        p.card = self.make_card_budget();
+                    }
+                    p
+                } else {
+                    let (b, d) = host()?.shared_buffer(Pool::Bind, 256)?;
+                    let card = self.make_card_budget();
+                    BudgetBuffers { mapped: (b, d as usize), card }
+                };
+                slot = self.budget.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.is_none() {
+                    *slot = Some(pair);
+                } else {
+                    let bytes = budget_pair_bytes(&pair);
+                    let excess = SPARE_BUDGET.lock().unwrap_or_else(|e| e.into_inner()).give(
+                        pair,
+                        bytes,
+                        SPARE_BUDGET_MOST,
+                        now_ms(),
+                    );
+                    drop(excess);
+                }
+            }
+            let pair = slot.as_ref()?;
+            // SAFETY: live buffer.
+            let gpu = unsafe { pair.card.as_ref().unwrap_or(&pair.mapped.0).GetGPUVirtualAddress() };
+            (gpu, pair.card.clone())
+        };
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
-            let at = *data;
-            // SAFETY: the list's own mapped words, written before it runs.
-            // The words after the budget hold what the clamp noted about the
-            // list's last run (mesh dispatches: the largest group count
-            // asked for, the groups asked in all; with the card's copy, as
-            // the list's end copied them here): taken, then zeroed.
-            deferred.copies.push(Step::Host(Box::new(move || unsafe {
-                let words = at as *mut u32;
-                let (largest, all) = (words.add(1).read_volatile(), words.add(2).read_volatile());
-                MESH_GROUPS[0].fetch_max(u64::from(largest), Ordering::Relaxed);
-                MESH_GROUPS[1].fetch_add(u64::from(all), Ordering::Relaxed);
-                // Word 0: the budget the last run spent (with the card's
-                // copy, as the list's end copied it here).
-                let spent = u64::from(words.read_volatile());
-                BUDGET_SPENT[0].fetch_max(spent, Ordering::Relaxed);
-                if spent >= 1 << 27 {
-                    BUDGET_SPENT[1].fetch_add(1, Ordering::Relaxed);
-                }
-                for (k, note) in CLAMP_NOTES.iter().enumerate() {
-                    note.fetch_add(u64::from(words.add(5 + k).read_volatile()), Ordering::Relaxed);
-                }
-                // Words 7 and 8: the check of records executed as made
-                // (`crate::indirect::record_check`).
-                #[cfg(feature = "diagnostics")]
-                {
-                    let asked = &crate::indirect::EXEMPT_ASKED;
-                    asked[0].fetch_add(u64::from(words.add(7).read_volatile()), Ordering::Relaxed);
-                    asked[1].fetch_max(u64::from(words.add(8).read_volatile()), Ordering::Relaxed);
-                    asked[2].fetch_max(u64::from(words.add(9).read_volatile()), Ordering::Relaxed);
-                }
-                for k in 0..10 {
-                    words.add(k).write_volatile(0);
-                }
-            })));
             drop(deferred);
             if let Some(card) = card {
-                self.zero_card_budget(card);
+                self.zero_card_budget(&card);
             }
         }
-        // SAFETY: a live buffer.
-        Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
+        Some(gpu)
     }
 
     /// The budget's words in the card's own memory, if the list can zero
@@ -13951,16 +14554,19 @@ impl HostList {
 
     /// Before the list closes, if this recording charged the card's copy
     /// of the budget: its notes on mesh records go to the mapped words
-    /// (read at the next submission), and it goes back to common.
+    /// (read at the next clear), and it goes back to common.
     fn card_budget_out(&self) {
         if !self.deferred().budget_zeroed {
             return;
         }
-        let (Some(Some(card)), Some(Some((mapped, _)))) =
-            (self.card_budget.get(), self.budget.get())
-        else {
+        let guard = self.budget.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pair) = guard.as_ref() else {
             return;
         };
+        let Some(card) = &pair.card else {
+            return;
+        };
+        let mapped = &pair.mapped.0;
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
@@ -13980,37 +14586,48 @@ impl HostList {
     }
 
     /// A device-local unordered-access buffer of at least `size` bytes for
-    /// clamped indirect arguments, reused across executions and resets of the
-    /// list. Smaller buffers replaced mid-list stay alive until
+    /// clamped indirect arguments, reused via [`SPARE_INDIRECT`] across lists
+    /// and resets. Smaller buffers replaced mid-list stay alive until
     /// [`HostList::reset`].
     pub(crate) fn indirect_scratch(&self, size: u64) -> Option<ID3D12Resource> {
         let needed = size.max(64 << 10);
-        let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((buffer, cap)) = &*slot
-            && *cap >= needed
+        let prev = {
+            let slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((buffer, cap)) = &*slot
+                && *cap >= needed
+            {
+                return Some(buffer.clone());
+            }
+            slot.as_ref().map_or(0, |(_, cap)| *cap)
+        };
+        let alloc = indirect_bucket(prev.saturating_mul(2).max(needed));
+        let (buffer, cap) = if let Some(hit) = SPARE_INDIRECT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_bucket(needed, alloc)
         {
-            return Some(buffer.clone());
-        }
-        let prev = slot.as_ref().map_or(0, |(_, cap)| *cap);
-        let alloc = prev
-            .saturating_mul(2)
-            .max(needed)
-            .next_multiple_of(64 << 10);
-        // A piece of a heap of ours (`crate::heaps`): a clamp writes a place
-        // of it before the execution it is for fetches there.
-        let host = host()?;
-        let buffer = crate::heaps::buffer(
-            &host.device,
-            crate::heaps::Kind::Card,
-            Pool::Bind,
-            alloc,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        )
-        .or_else(|| host.uav_buffer(Pool::Bind, alloc))?;
-        name(&buffer, || format!("indirect arguments {alloc:#x}"));
-        let old = slot.replace((buffer.clone(), alloc));
-        drop(slot);
+            hit
+        } else {
+            // A piece of a heap of ours (`crate::heaps`): a clamp writes a place
+            // of it before the execution it is for fetches there.
+            let host = host()?;
+            let buffer = crate::heaps::buffer(
+                &host.device,
+                crate::heaps::Kind::Card,
+                Pool::Bind,
+                alloc,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            )
+            .or_else(|| host.uav_buffer(Pool::Bind, alloc))?;
+            name(&buffer, || format!("indirect arguments {alloc:#x}"));
+            (buffer, alloc)
+        };
+        let old = self
+            .indirect_args
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace((buffer.clone(), cap));
         if let Some((old_buf, _)) = old {
             self.keep(&old_buf);
         }
@@ -17952,7 +18569,12 @@ mod execute_own_retirement_tests {
         stamp_ready_retirements(
             80,
             vec![Retired(Box::new(FlagOnDrop(Arc::clone(&dropped_retired))))],
-            vec![(0, 64, Box::new(FlagOnDrop(Arc::clone(&dropped_release))))],
+            vec![ReleaseEntry {
+                at: 0,
+                entries: 1,
+                bytes: 64,
+                object: Box::new(FlagOnDrop(Arc::clone(&dropped_release))),
+            }],
         );
 
         assert!(dropped_retired.load(Ordering::SeqCst));
@@ -18001,6 +18623,564 @@ mod execute_own_retirement_tests {
         assert!(!Host::mips_send_needs_sync([false, false], [false]));
         assert!(Host::mips_send_needs_sync([true, false], [false]));
         assert!(Host::mips_send_needs_sync([false], [true]));
+    }
+
+    fn wait_for_reaper_drained() {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let stats = reaper_stats();
+            if stats.queued_entries == 0 && stats.accounted_bytes == 0 {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for larp-reaper drain: {stats:?}"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    fn reset_reaper_peaks_for_test() {
+        REAPER_PEAK_BYTES.store(0, Ordering::SeqCst);
+        REAPER_PEAK_ENTRIES.store(0, Ordering::SeqCst);
+        REAPER_OLDEST_AGE_MS.store(0, Ordering::SeqCst);
+    }
+
+    struct CountDrop(Arc<AtomicUsize>);
+    impl Drop for CountDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct GateDrop {
+        entered: Arc<Barrier>,
+        release: Arc<Barrier>,
+    }
+    impl Drop for GateDrop {
+        fn drop(&mut self) {
+            self.entered.wait();
+            self.release.wait();
+        }
+    }
+
+    #[test]
+    fn bury_retains_in_place_and_preserves_queue_capacity() {
+        let _state = StateGuard::enter(400, 400);
+
+        // Verify `drain_ready_in_place` preserves backing pointer/capacity across partial drains.
+        let mut list: Vec<(u64, usize)> = Vec::with_capacity(64);
+        let orig_ptr = list.as_ptr();
+        let orig_cap = list.capacity();
+        list.extend([(10, 1), (20, 2), (12, 3), (30, 4), (15, 5)]);
+        let mut keep = Vec::new();
+        let mut done = Vec::new();
+
+        // No item ready -> untouched, zero moves.
+        drain_ready_in_place(&mut list, &mut keep, &mut done, |&(at, _)| at <= 5);
+        assert!(done.is_empty());
+        assert_eq!(list, vec![(10, 1), (20, 2), (12, 3), (30, 4), (15, 5)]);
+        assert_eq!(list.as_ptr(), orig_ptr);
+        assert_eq!(list.capacity(), orig_cap);
+
+        // Partial drain (`at <= 15`) keeps unready items in order and preserves buffer capacity.
+        drain_ready_in_place(&mut list, &mut keep, &mut done, |&(at, _)| at <= 15);
+        assert_eq!(done, vec![(10, 1), (12, 3), (15, 5)]);
+        assert_eq!(list, vec![(20, 2), (30, 4)]);
+        assert!(keep.is_empty());
+        assert_eq!(list.as_ptr(), orig_ptr);
+        assert_eq!(list.capacity(), orig_cap);
+
+        // End-to-end `bury()` preserves capacity on both `RETIRED` and `RETIRED_RELEASE`.
+        let r_cap = {
+            let mut r = RETIRED.lock().unwrap();
+            r.reserve(64);
+            r.capacity()
+        };
+        let rr_cap = {
+            let mut rr = RETIRED_RELEASE.lock().unwrap();
+            rr.reserve(64);
+            rr.capacity()
+        };
+
+        STARTED.store(402, Ordering::SeqCst);
+        let drop_401 = Arc::new(AtomicBool::new(false));
+        let drop_402 = Arc::new(AtomicBool::new(false));
+        let rel_401 = Arc::new(AtomicBool::new(false));
+        let rel_402 = Arc::new(AtomicBool::new(false));
+        {
+            let mut r = RETIRED.lock().unwrap();
+            r.push((401, Retired(Box::new(FlagOnDrop(Arc::clone(&drop_401))))));
+            r.push((402, Retired(Box::new(FlagOnDrop(Arc::clone(&drop_402))))));
+        }
+        {
+            let mut rr = RETIRED_RELEASE.lock().unwrap();
+            rr.push(ReleaseEntry {
+                at: 401,
+                entries: 1,
+                bytes: 64,
+                object: Box::new(FlagOnDrop(Arc::clone(&rel_401))),
+            });
+            rr.push(ReleaseEntry {
+                at: 402,
+                entries: 1,
+                bytes: 64,
+                object: Box::new(FlagOnDrop(Arc::clone(&rel_402))),
+            });
+        }
+        RETIRED_QUEUED.store(4, Ordering::SeqCst);
+
+        FINISHED.store(401, Ordering::SeqCst);
+        bury(401);
+        assert!(drop_401.load(Ordering::SeqCst));
+        assert!(!drop_402.load(Ordering::SeqCst));
+        assert!(wait_for_flag(&rel_401));
+        assert!(!rel_402.load(Ordering::SeqCst));
+        assert_eq!(retired_waiting(), 2);
+        assert_eq!(RETIRED.lock().unwrap().capacity(), r_cap);
+        assert_eq!(RETIRED_RELEASE.lock().unwrap().capacity(), rr_cap);
+
+        FINISHED.store(402, Ordering::SeqCst);
+        bury(402);
+        assert!(drop_402.load(Ordering::SeqCst));
+        assert!(wait_for_flag(&rel_402));
+        assert_eq!(retired_waiting(), 0);
+        assert_eq!(RETIRED.lock().unwrap().capacity(), r_cap);
+        assert_eq!(RETIRED_RELEASE.lock().unwrap().capacity(), rr_cap);
+    }
+
+    #[test]
+    fn reaper_zero_byte_batches_enforce_entry_and_byte_bounds() {
+        let _state = StateGuard::enter(500, 500);
+        wait_for_reaper_drained();
+        reset_reaper_peaks_for_test();
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        STARTED.store(501, Ordering::SeqCst);
+        retire_release(
+            0,
+            GateDrop {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            },
+        );
+        FINISHED.store(501, Ordering::SeqCst);
+        bury(501);
+        entered.wait();
+
+        let stats_gate = reaper_stats();
+        assert_eq!(stats_gate.queued_entries, 1);
+        assert_eq!(stats_gate.accounted_bytes, MIN_UNKNOWN_ENTRY_BYTES);
+
+        // 1. Large zero-byte batch via individual `retire_release(0, ...)`: only
+        //    `REAPER_ENTRY_BUDGET - 1` entries offload; overflow drops inline immediately.
+        const BATCH: usize = REAPER_ENTRY_BUDGET + 905;
+        let dropped = Arc::new(AtomicUsize::new(0));
+        STARTED.store(502, Ordering::SeqCst);
+        for _ in 0..BATCH {
+            retire_release(0, CountDrop(Arc::clone(&dropped)));
+        }
+        FINISHED.store(502, Ordering::SeqCst);
+        bury(502);
+
+        let stats_full = reaper_stats();
+        assert_eq!(stats_full.queued_entries, REAPER_ENTRY_BUDGET);
+        assert_eq!(
+            stats_full.accounted_bytes,
+            REAPER_ENTRY_BUDGET * MIN_UNKNOWN_ENTRY_BYTES
+        );
+        assert!(stats_full.accounted_bytes <= REAPER_BYTE_BUDGET);
+        assert_eq!(dropped.load(Ordering::SeqCst), BATCH - (REAPER_ENTRY_BUDGET - 1));
+
+        // 2. Single large zero-byte `Vec` via `retire_release_many` exceeding `REAPER_ENTRY_BUDGET`
+        //    must also drop inline immediately without sneaking past the entry cap.
+        let vec_dropped = Arc::new(AtomicUsize::new(0));
+        let big_vec: Vec<CountDrop> = (0..REAPER_ENTRY_BUDGET + 100)
+            .map(|_| CountDrop(Arc::clone(&vec_dropped)))
+            .collect();
+        STARTED.store(503, Ordering::SeqCst);
+        retire_release_many(big_vec.len(), 0, big_vec);
+        FINISHED.store(503, Ordering::SeqCst);
+        bury(503);
+
+        assert_eq!(vec_dropped.load(Ordering::SeqCst), REAPER_ENTRY_BUDGET + 100);
+        let stats_after_vec = reaper_stats();
+        assert_eq!(stats_after_vec.queued_entries, REAPER_ENTRY_BUDGET);
+        assert_eq!(
+            stats_after_vec.accounted_bytes,
+            REAPER_ENTRY_BUDGET * MIN_UNKNOWN_ENTRY_BYTES
+        );
+
+        release.wait();
+        wait_for_reaper_drained();
+        assert_eq!(dropped.load(Ordering::SeqCst), BATCH);
+
+        // 3. Byte-budget bound: 24 MiB chunks stop at 64 MiB even when entry count is tiny.
+        let entered2 = Arc::new(Barrier::new(2));
+        let release2 = Arc::new(Barrier::new(2));
+        STARTED.store(504, Ordering::SeqCst);
+        retire_release(
+            0,
+            GateDrop {
+                entered: Arc::clone(&entered2),
+                release: Arc::clone(&release2),
+            },
+        );
+        FINISHED.store(504, Ordering::SeqCst);
+        bury(504);
+        entered2.wait();
+
+        let big_dropped = Arc::new(AtomicUsize::new(0));
+        STARTED.store(505, Ordering::SeqCst);
+        for _ in 0..3 {
+            retire_release(24 * 1024 * 1024, CountDrop(Arc::clone(&big_dropped)));
+        }
+        FINISHED.store(505, Ordering::SeqCst);
+        bury(505);
+
+        let stats_bytes = reaper_stats();
+        assert_eq!(stats_bytes.queued_entries, 3);
+        assert_eq!(stats_bytes.accounted_bytes, 48 * 1024 * 1024 + MIN_UNKNOWN_ENTRY_BYTES);
+        assert!(stats_bytes.accounted_bytes <= REAPER_BYTE_BUDGET);
+        assert_eq!(big_dropped.load(Ordering::SeqCst), 1);
+
+        release2.wait();
+        wait_for_reaper_drained();
+        assert_eq!(big_dropped.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn reaper_tracks_peak_entries_bytes_and_oldest_age() {
+        let _state = StateGuard::enter(520, 520);
+        wait_for_reaper_drained();
+        reset_reaper_peaks_for_test();
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        STARTED.store(521, Ordering::SeqCst);
+        retire_release(
+            0,
+            GateDrop {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            },
+        );
+        FINISHED.store(521, Ordering::SeqCst);
+        bury(521);
+        entered.wait();
+
+        // Sleep briefly while the gate batch sits in `larp-reaper`, then enqueue another batch.
+        std::thread::sleep(Duration::from_millis(25));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        STARTED.store(522, Ordering::SeqCst);
+        for _ in 0..4 {
+            retire_release(2 * 1024 * 1024, CountDrop(Arc::clone(&dropped)));
+        }
+        retire_release(0, CountDrop(Arc::clone(&dropped)));
+        FINISHED.store(522, Ordering::SeqCst);
+        bury(522);
+
+        let mid = reaper_stats();
+        assert_eq!(mid.queued_entries, 6);
+        assert_eq!(mid.accounted_bytes, 8 * 1024 * 1024 + 2 * MIN_UNKNOWN_ENTRY_BYTES);
+        assert_eq!(mid.peak_entries, 6);
+        assert_eq!(mid.peak_bytes, 8 * 1024 * 1024 + 2 * MIN_UNKNOWN_ENTRY_BYTES);
+        assert!(mid.oldest_age_ms >= 20, "expected oldest_age_ms >= 20, got {}", mid.oldest_age_ms);
+        assert!(mid.peak_oldest_age_ms >= mid.oldest_age_ms);
+
+        release.wait();
+        wait_for_reaper_drained();
+        assert_eq!(dropped.load(Ordering::SeqCst), 5);
+
+        let after = reaper_stats();
+        assert_eq!(after.queued_entries, 0);
+        assert_eq!(after.accounted_bytes, 0);
+        assert_eq!(after.oldest_age_ms, 0);
+        assert_eq!(after.peak_entries, 6);
+        assert_eq!(after.peak_bytes, 8 * 1024 * 1024 + 2 * MIN_UNKNOWN_ENTRY_BYTES);
+        assert!(after.peak_oldest_age_ms >= 20);
+    }
+
+    #[test]
+    fn reaper_channel_full_and_disconnected_rollback_bytes_and_entries() {
+        let _state = StateGuard::enter(540, 540);
+        wait_for_reaper_drained();
+        reset_reaper_peaks_for_test();
+
+        let dummy_batch = || ReaperBatch {
+            seq: 0,
+            entries: 0,
+            bytes: 0,
+            enqueued_at: Instant::now(),
+            items: Vec::new(),
+        };
+
+        // 1. Whole-batch fast path hitting `TrySendError::Full`.
+        let (full_tx, _full_rx) = std::sync::mpsc::sync_channel::<ReaperBatch>(1);
+        full_tx.try_send(dummy_batch()).unwrap();
+
+        let dropped_full = Arc::new(AtomicUsize::new(0));
+        let batch_full: Vec<ReleaseEntry> = (0..4)
+            .map(|i| ReleaseEntry {
+                at: 540,
+                entries: 1,
+                bytes: if i == 0 { 0 } else { 1024 * 1024 },
+                object: Box::new(CountDrop(Arc::clone(&dropped_full))),
+            })
+            .collect();
+        let recycled = bury_release_with(&full_tx, batch_full);
+        assert!(recycled.is_empty());
+        assert_eq!(dropped_full.load(Ordering::SeqCst), 4);
+        assert_eq!(REAPER_ENTRIES.load(Ordering::SeqCst), 0);
+        assert_eq!(REAPER_BYTES.load(Ordering::SeqCst), 0);
+        assert_eq!(REAPER_PEAK_ENTRIES.load(Ordering::SeqCst), 0);
+        assert_eq!(REAPER_PEAK_BYTES.load(Ordering::SeqCst), 0);
+        assert!(REAPER_PENDING_TIMESTAMPS.lock().unwrap().is_empty());
+
+        // 2. Partial-admission path hitting `TrySendError::Full`.
+        let dropped_partial = Arc::new(AtomicUsize::new(0));
+        let batch_partial: Vec<ReleaseEntry> = (0..REAPER_ENTRY_BUDGET + 5)
+            .map(|_| ReleaseEntry {
+                at: 540,
+                entries: 1,
+                bytes: 0,
+                object: Box::new(CountDrop(Arc::clone(&dropped_partial))),
+            })
+            .collect();
+        let _ = bury_release_with(&full_tx, batch_partial);
+        assert_eq!(dropped_partial.load(Ordering::SeqCst), REAPER_ENTRY_BUDGET + 5);
+        assert_eq!(REAPER_ENTRIES.load(Ordering::SeqCst), 0);
+        assert_eq!(REAPER_BYTES.load(Ordering::SeqCst), 0);
+        assert_eq!(REAPER_PEAK_ENTRIES.load(Ordering::SeqCst), 0);
+        assert_eq!(REAPER_PEAK_BYTES.load(Ordering::SeqCst), 0);
+        assert!(REAPER_PENDING_TIMESTAMPS.lock().unwrap().is_empty());
+
+        // 3. `TrySendError::Disconnected`.
+        let (disc_tx, disc_rx) = std::sync::mpsc::sync_channel::<ReaperBatch>(1);
+        drop(disc_rx);
+        let dropped_disc = Arc::new(AtomicUsize::new(0));
+        let batch_disc: Vec<ReleaseEntry> = (0..3)
+            .map(|_| ReleaseEntry {
+                at: 540,
+                entries: 2,
+                bytes: 512 * 1024,
+                object: Box::new(CountDrop(Arc::clone(&dropped_disc))),
+            })
+            .collect();
+        let _ = bury_release_with(&disc_tx, batch_disc);
+        assert_eq!(dropped_disc.load(Ordering::SeqCst), 3);
+        assert_eq!(REAPER_ENTRIES.load(Ordering::SeqCst), 0);
+        assert_eq!(REAPER_BYTES.load(Ordering::SeqCst), 0);
+        assert_eq!(REAPER_PEAK_ENTRIES.load(Ordering::SeqCst), 0);
+        assert_eq!(REAPER_PEAK_BYTES.load(Ordering::SeqCst), 0);
+        assert!(REAPER_PENDING_TIMESTAMPS.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn benchmark_reaper_batching_and_scratch_reuse() {
+        use std::hint::black_box;
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        fn mem_snapshot() -> (u64, u64, u64) {
+            let mut pmc: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+            pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+            unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut pmc).cast(), pmc.cb) };
+            let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+            mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+            unsafe { GlobalMemoryStatusEx(&mut mem) };
+            (pmc.PrivateUsage as u64, pmc.WorkingSetSize as u64, mem.ullAvailPageFile)
+        }
+
+        fn percentiles_us(samples: &mut [u64]) -> (f64, f64, f64) {
+            samples.sort_unstable();
+            let pick = |pct: usize| -> f64 {
+                let idx = (samples.len() - 1) * pct / 100;
+                samples[idx] as f64 / 1000.0
+            };
+            (pick(50), pick(95), pick(99))
+        }
+
+        let _state = StateGuard::enter(600, 600);
+        wait_for_reaper_drained();
+
+        // 1. Paired synthetic A/B: SubmitWindow::drain_ready / bury scratch reuse vs partition.
+        const ROUNDS: usize = 2_000;
+        const QUEUE_LEN: usize = 512;
+        const READY_PER_ROUND: usize = 128;
+
+        let mut old_samples = Vec::with_capacity(ROUNDS);
+        let mut old_alloc_count = 0usize;
+        let mut old_alloc_bytes = 0usize;
+        let mut old_list: Vec<(u64, usize)> = Vec::with_capacity(QUEUE_LEN);
+        for round in 0..ROUNDS {
+            while old_list.len() < QUEUE_LEN {
+                old_list.push((round as u64 + (old_list.len() / READY_PER_ROUND) as u64, old_list.len()));
+            }
+            let t0 = Instant::now();
+            let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut old_list)
+                .into_iter()
+                .partition(|&(at, _)| at <= round as u64);
+            old_alloc_count += 2;
+            old_alloc_bytes +=
+                (done.capacity() + keep.capacity()) * std::mem::size_of::<(u64, usize)>();
+            old_list = keep;
+            black_box(done.len());
+            old_samples.push(t0.elapsed().as_nanos() as u64);
+        }
+
+        let mut new_samples = Vec::with_capacity(ROUNDS);
+        let mut new_alloc_count = 0usize;
+        let mut new_alloc_bytes = 0usize;
+        let mut new_list: Vec<(u64, usize)> = Vec::with_capacity(QUEUE_LEN);
+        let mut new_keep: Vec<(u64, usize)> = Vec::with_capacity(QUEUE_LEN);
+        let mut new_done: Vec<(u64, usize)> = Vec::with_capacity(READY_PER_ROUND);
+        let mut prev_keep_cap = new_keep.capacity();
+        let mut prev_done_cap = new_done.capacity();
+        for round in 0..ROUNDS {
+            while new_list.len() < QUEUE_LEN {
+                new_list.push((round as u64 + (new_list.len() / READY_PER_ROUND) as u64, new_list.len()));
+            }
+            let t0 = Instant::now();
+            new_done.clear();
+            drain_ready_in_place(&mut new_list, &mut new_keep, &mut new_done, |&(at, _)| {
+                at <= round as u64
+            });
+            if new_keep.capacity() > prev_keep_cap {
+                new_alloc_count += 1;
+                new_alloc_bytes += new_keep.capacity() * std::mem::size_of::<(u64, usize)>();
+                prev_keep_cap = new_keep.capacity();
+            }
+            if new_done.capacity() > prev_done_cap {
+                new_alloc_count += 1;
+                new_alloc_bytes += new_done.capacity() * std::mem::size_of::<(u64, usize)>();
+                prev_done_cap = new_done.capacity();
+            }
+            black_box(new_done.len());
+            new_samples.push(t0.elapsed().as_nanos() as u64);
+        }
+
+        let (op50, op95, op99) = percentiles_us(&mut old_samples);
+        let (np50, np95, np99) = percentiles_us(&mut new_samples);
+        println!(
+            "synthetic_ab_scratch_drain ({ROUNDS} rounds, {QUEUE_LEN} queued, {READY_PER_ROUND} ready/round): \
+             old p50={op50:.2}us p95={op95:.2}us p99={op99:.2}us allocs={old_alloc_count} bytes={old_alloc_bytes} | \
+             new p50={np50:.2}us p95={np95:.2}us p99={np99:.2}us allocs={new_alloc_count} bytes={new_alloc_bytes}"
+        );
+
+        // 2. Paired synthetic A/B: per-item retire vs batched retire_release_many + bury.
+        const BATCH_ROUNDS: usize = 1_000;
+        const ITEMS_PER_BATCH: usize = 64;
+        let mut per_item_samples = Vec::with_capacity(BATCH_ROUNDS);
+        let mut batched_samples = Vec::with_capacity(BATCH_ROUNDS);
+        let mut old_retire_allocs = 0usize;
+        let mut old_retire_bytes = 0usize;
+        let mut new_retire_allocs = 0usize;
+        let mut new_retire_bytes = 0usize;
+
+        for i in 0..BATCH_ROUNDS {
+            let stamp = 601 + i as u64;
+            STARTED.store(stamp, Ordering::SeqCst);
+            let t0 = Instant::now();
+            for v in 0..ITEMS_PER_BATCH {
+                retire(v as u64);
+                old_retire_allocs += 1;
+                old_retire_bytes += std::mem::size_of::<u64>();
+            }
+            FINISHED.store(stamp, Ordering::SeqCst);
+            bury(stamp);
+            per_item_samples.push(t0.elapsed().as_nanos() as u64);
+        }
+
+        wait_for_reaper_drained();
+        for i in 0..BATCH_ROUNDS {
+            let stamp = 2001 + i as u64;
+            STARTED.store(stamp, Ordering::SeqCst);
+            let mut batch: Vec<u64> = Vec::with_capacity(ITEMS_PER_BATCH);
+            for v in 0..ITEMS_PER_BATCH {
+                batch.push(v as u64);
+            }
+            new_retire_allocs += 2; // 1 Vec + 1 Box<dyn Any>
+            new_retire_bytes +=
+                batch.capacity() * std::mem::size_of::<u64>() + std::mem::size_of::<Vec<u64>>();
+            let t0 = Instant::now();
+            retire_release_many(batch.len(), 0, batch);
+            FINISHED.store(stamp, Ordering::SeqCst);
+            bury(stamp);
+            batched_samples.push(t0.elapsed().as_nanos() as u64);
+        }
+        wait_for_reaper_drained();
+
+        let (bp50, bp95, bp99) = percentiles_us(&mut per_item_samples);
+        let (ap50, ap95, ap99) = percentiles_us(&mut batched_samples);
+        println!(
+            "synthetic_ab_retire_batch ({BATCH_ROUNDS} rounds x {ITEMS_PER_BATCH} items): \
+             old_per_item p50={bp50:.2}us p95={bp95:.2}us p99={bp99:.2}us allocs={old_retire_allocs} bytes={old_retire_bytes} | \
+             new_batched p50={ap50:.2}us p95={ap95:.2}us p99={ap99:.2}us allocs={new_retire_allocs} bytes={new_retire_bytes}"
+        );
+
+        // 3. Mass eviction memory footprint & system commit headroom with zero-byte + 1 MiB payloads.
+        reset_reaper_peaks_for_test();
+        let (priv_before, ws_before, avail_pf_before) = mem_snapshot();
+        let mut priv_peak = priv_before;
+        let mut ws_peak = ws_before;
+        let mut avail_pf_min = avail_pf_before;
+
+        STARTED.store(4001, Ordering::SeqCst);
+        for _ in 0..8_192 {
+            retire_release(0, [0u64; 8]);
+        }
+        for _ in 0..128 {
+            retire_release(1024 * 1024, vec![0xA5u8; 1024 * 1024]);
+        }
+        let (priv_mid, ws_mid, avail_pf_mid) = mem_snapshot();
+        priv_peak = priv_peak.max(priv_mid);
+        ws_peak = ws_peak.max(ws_mid);
+        avail_pf_min = avail_pf_min.min(avail_pf_mid);
+
+        FINISHED.store(4001, Ordering::SeqCst);
+        bury(4001);
+        let stats_post_bury = reaper_stats();
+        let (priv_bury, ws_bury, avail_pf_bury) = mem_snapshot();
+        priv_peak = priv_peak.max(priv_bury);
+        ws_peak = ws_peak.max(ws_bury);
+        avail_pf_min = avail_pf_min.min(avail_pf_bury);
+
+        wait_for_reaper_drained();
+        let stats_final = reaper_stats();
+        let (priv_after, ws_after, avail_pf_after) = mem_snapshot();
+
+        assert!(stats_post_bury.queued_entries <= REAPER_ENTRY_BUDGET);
+        assert!(stats_post_bury.accounted_bytes <= REAPER_BYTE_BUDGET);
+        assert!(stats_final.peak_entries <= REAPER_ENTRY_BUDGET);
+        assert!(stats_final.peak_bytes <= REAPER_BYTE_BUDGET);
+
+        println!(
+            "synthetic_eviction_mem (8192 zero-byte + 128 MiB): \
+             reaper_post_bury=(entries={}, bytes={}, oldest_ms={}) \
+             reaper_peak=(entries={}, bytes={}, oldest_ms={}) \
+             private_bytes=(before={} peak={} after={}) \
+             working_set=(before={} peak={} after={}) \
+             avail_pagefile=(before={} min={} after={})",
+            stats_post_bury.queued_entries,
+            stats_post_bury.accounted_bytes,
+            stats_post_bury.oldest_age_ms,
+            stats_final.peak_entries,
+            stats_final.peak_bytes,
+            stats_final.peak_oldest_age_ms,
+            priv_before,
+            priv_peak,
+            priv_after,
+            ws_before,
+            ws_peak,
+            ws_after,
+            avail_pf_before,
+            avail_pf_min,
+            avail_pf_after,
+        );
     }
 }
 
@@ -18253,7 +19433,7 @@ impl Host {
             if let Some(panel) = overlay {
                 crate::overlay::submitted(&panel, flown);
                 // Until the list that copies from it has run.
-                retire(panel);
+                retire_release(0, panel);
             }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
@@ -20495,8 +21675,7 @@ pub(crate) mod pix_test_support {
             behind: OnceLock::new(),
             leases: Mutex::new([None, None, None]),
             pipelines: Mutex::default(),
-            budget: OnceLock::new(),
-            card_budget: OnceLock::new(),
+            budget: Mutex::default(),
             indirect_args: Mutex::default(),
             card_constants: Mutex::default(),
             card_reads: Mutex::default(),
@@ -20587,6 +21766,124 @@ pub(crate) mod pix_test_support {
 
         crate::query::reset(&host_list);
         assert!(host_list.skippable_after_steps());
+    }
+
+    #[test]
+    fn spare_pool_enforces_bound_bucket_matching_and_idle_trim() {
+        let mut spare = Spare::<u32>::new();
+        assert!(spare.give(1, 64 << 10, 128 << 10, 1_000).is_none());
+        assert!(spare.give(2, 64 << 10, 128 << 10, 2_000).is_none());
+        assert_eq!(spare.give(3, 64 << 10, 128 << 10, 3_000), Some(3));
+        assert_eq!(spare.bytes, 128 << 10);
+
+        assert_eq!(spare.take(64 << 10), Some(2));
+        assert!(spare.give(4, 128 << 10, 256 << 10, 5_000).is_none());
+        assert_eq!(spare.take_bucket(64 << 10, 64 << 10), Some((1, 64 << 10)));
+        assert_eq!(spare.take_bucket(64 << 10, 64 << 10), Some((4, 128 << 10)));
+        assert_eq!(spare.bytes, 0);
+
+        assert!(spare.give(10, 1 << 20, 4 << 20, 1_000).is_none());
+        assert!(spare.give(20, 1 << 20, 4 << 20, 15_000).is_none());
+        let trimmed = spare.trim_idle(16_000, 10_000);
+        assert_eq!(trimmed, vec![10]);
+        assert_eq!(spare.bytes, 1 << 20);
+        assert_eq!(spare.take_any(), Some(20));
+    }
+
+    #[test]
+    fn host_list_clear_reuses_small_containers_and_shrinks_oversized_ones() {
+        let (host_list, _log) = mock_host_list();
+
+        let over_entries = (KEEP_BYTES / std::mem::size_of::<(usize, usize, usize)>()) + 64;
+        host_list
+            .card_reads
+            .lock()
+            .unwrap()
+            .extend((0..over_entries).map(|i| (i, i, i + 1)));
+        assert!(
+            host_list.card_reads.lock().unwrap().capacity()
+                * std::mem::size_of::<(usize, usize, usize)>()
+                > KEEP_BYTES
+        );
+
+        let over_notes = (KEEP_BYTES / std::mem::size_of::<Note>()) + 64;
+        host_list
+            .notes
+            .lock()
+            .unwrap()
+            .extend((0..over_notes).map(|i| (format!("draw_{i}"), None)));
+        assert!(
+            host_list.notes.lock().unwrap().capacity() * std::mem::size_of::<Note>() > KEEP_BYTES
+        );
+
+        let away_cap = {
+            let mut away = host_list.away.lock().unwrap();
+            away.reserve(8);
+            away.capacity()
+        };
+        host_list.pipelines.lock().unwrap().insert("pso_a".into());
+
+        host_list.clear();
+
+        assert_eq!(host_list.card_reads.lock().unwrap().capacity(), 0);
+        assert_eq!(host_list.notes.lock().unwrap().capacity(), 0);
+        assert_eq!(host_list.away.lock().unwrap().capacity(), away_cap);
+        assert!(host_list.pipelines.lock().unwrap().is_empty());
+
+        host_list.card_reads.lock().unwrap().reserve(16);
+        let retained_cap = host_list.card_reads.lock().unwrap().capacity();
+        host_list.card_reads.lock().unwrap().push((1, 2, 3));
+        host_list.clear();
+        assert_eq!(host_list.card_reads.lock().unwrap().capacity(), retained_cap);
+
+        // Verify FastMap/BTreeSet `Reuse` threshold behavior directly as well.
+        let mut small_map: FastMap<usize, u64> = FastMap::default();
+        small_map.reserve(16);
+        let small_map_cap = small_map.capacity();
+        small_map.insert(1, 2);
+        small_map.reuse();
+        assert!(small_map.is_empty());
+        assert_eq!(small_map.capacity(), small_map_cap);
+
+        let mut huge_map: FastMap<usize, [u64; 4]> = FastMap::default();
+        let over_map = (KEEP_BYTES / std::mem::size_of::<(usize, [u64; 4])>()) + 64;
+        for i in 0..over_map {
+            huge_map.insert(i, [i as u64; 4]);
+        }
+        assert!(huge_map.capacity() * std::mem::size_of::<(usize, [u64; 4])>() > KEEP_BYTES);
+        huge_map.reuse();
+        assert_eq!(huge_map.capacity(), 0);
+    }
+
+    #[test]
+    fn harvest_and_zero_budget_collects_telemetry_and_clears_words() {
+        let mut words = [0u32; 10];
+        words[0] = 42;
+        words[1] = 17;
+        words[2] = 99;
+        words[5] = 3;
+        words[6] = 4;
+        words[7] = 5;
+        words[8] = 6;
+        words[9] = 7;
+
+        let prev_mesh_all = MESH_GROUPS[1].load(Ordering::Relaxed);
+        let prev_note0 = CLAMP_NOTES[0].load(Ordering::Relaxed);
+        let prev_note1 = CLAMP_NOTES[1].load(Ordering::Relaxed);
+
+        // SAFETY: `words` is valid for 10 `u32` words.
+        unsafe { harvest_and_zero_budget(words.as_mut_ptr() as usize) };
+
+        assert_eq!(words, [0u32; 10]);
+        assert!(MESH_GROUPS[0].load(Ordering::Relaxed) >= 17);
+        assert!(MESH_GROUPS[1].load(Ordering::Relaxed) >= prev_mesh_all + 99);
+        assert!(BUDGET_SPENT[0].load(Ordering::Relaxed) >= 42);
+        assert!(CLAMP_NOTES[0].load(Ordering::Relaxed) >= prev_note0 + 3);
+        assert!(CLAMP_NOTES[1].load(Ordering::Relaxed) >= prev_note1 + 4);
+
+        // Second call on all-zero words leaves everything zero without panics.
+        unsafe { harvest_and_zero_budget(words.as_mut_ptr() as usize) };
+        assert_eq!(words, [0u32; 10]);
     }
 }
 

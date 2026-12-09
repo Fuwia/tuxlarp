@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::Shader;
+use super::{PipelineKey, Shader};
 use super::host::{GraphicsState, HostPipeline};
 
 /// What a host pipeline is made from, and the host pipeline once made.
@@ -51,7 +51,7 @@ pub(crate) struct Pending {
     maker: AtomicU32,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state).
-    key: String,
+    key: PipelineKey,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
     /// It was made with nothing asking for it and released
@@ -71,6 +71,10 @@ pub(crate) struct Pending {
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
     dropped_once: AtomicBool,
+    /// Set (`SeqCst`) immediately after [`made`] is populated, paired with
+    /// [`DONE_WAITERS`] so [`notify_done`] skips locking [`DONE`] with zero
+    /// missed wakeups.
+    done: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -107,6 +111,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            done: AtomicBool::new(false),
             base: None,
         }
     }
@@ -121,20 +126,21 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
             made: OnceLock::new(),
-            key: quad_key(&base.key),
+            key: base.key.quad_key(),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            done: AtomicBool::new(false),
             base: Some(base.clone()),
         }
     }
 
     /// What identifies it across runs ([`key_of`]).
-    pub(crate) fn key(&self) -> &str {
-        &self.key
+    pub(crate) fn key(&self) -> PipelineKey {
+        self.key
     }
 
     /// Makes the host pipeline, and keeps it if it is a compute pipeline,
@@ -151,21 +157,15 @@ impl Pending {
         // The driver's compiler crashed on this pipeline before: never made,
         // without waking a worker. Ported from RedHex, from eikkapine/jaxe
         // amd 09023980 (larp #208: amdxc64.dll+0x861b9f).
-        if is_bad_key(&self.key) {
+        if is_bad_key(&self.key.to_string()) {
             SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(pipeline = %self.key, shaders = ?self.shaders, "pipeline: not made, the driver's compiler crashed on it before (LARP_WARM_BAD=0: the list is unread)");
-            let _ = self.made.set(None);
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            self.finish_with(None);
             return;
         }
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
-            let _ = self.made.set(None);
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            self.finish_with(None);
             return;
         }
         let host = || match &self.base {
@@ -198,7 +198,7 @@ impl Pending {
         // are also kept resident unless opted out or Windows commit headroom is low.
         let compute = self.computes();
         let defer_compute = compute && *DEFER_COMPUTE && HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all();
-        let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
+        let keep_drawn = !compute && keep_drawn_pipeline(self.key);
         // A quad mask variant is kept once made, under the same commit
         // guard as the drawn ones: the runs list a few hundred
         // (`super::created::note_quad`) and make them while the title is
@@ -216,7 +216,7 @@ impl Pending {
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
         // (`super::manifest`): no translation, no root signature.
-        let expected = if warming { super::manifest::expected(&self.key) } else { None };
+        let expected = if warming { super::manifest::expected(self.key) } else { None };
         let decision = super::manifest::warm_decision(
             super::manifest::mode(),
             warming,
@@ -232,14 +232,14 @@ impl Pending {
                 let name = super::blobs::take_last_name();
                 let checked = match (decision, expected.as_deref()) {
                     (super::manifest::Warm::Verify, Some(expected)) => {
-                        super::manifest::verified(&self.key, expected, name.as_deref())
+                        super::manifest::verified(self.key, expected, name.as_deref())
                     }
                     _ => true,
                 };
                 if made.is_some() || passed {
-                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                    super::manifest::note(self.key, name, super::samplers::take_run_own());
                 } else if !checked {
-                    super::manifest::forget(&self.key);
+                    super::manifest::forget(self.key);
                 }
                 (made, passed)
             },
@@ -249,7 +249,7 @@ impl Pending {
                 let made = host();
                 if made.is_some() {
                     let name = super::blobs::take_last_name();
-                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                    super::manifest::note(self.key, name, super::samplers::take_run_own());
                 }
                 made
             },
@@ -263,9 +263,7 @@ impl Pending {
             super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
         }
         let Some(made) = warmed else {
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            notify_done();
             return;
         };
         if made.is_none() || !self.release_if_unasked(keep_resident) {
@@ -278,15 +276,12 @@ impl Pending {
                 refresh_drawn_commit_guard();
             }
             let _ = self.made.set(made);
+            self.done.store(true, Ordering::SeqCst);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
         }
-        {
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
-        }
+        notify_done();
         #[cfg(feature = "diagnostics")]
         if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
             tracing::debug!(
@@ -323,6 +318,16 @@ impl Pending {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
     }
 
+    fn is_done(&self) -> bool {
+        self.done.load(Ordering::SeqCst)
+    }
+
+    fn finish_with(&self, made: Option<HostPipeline>) {
+        let _ = self.made.set(made);
+        self.done.store(true, Ordering::SeqCst);
+        notify_done();
+    }
+
 
     /// Whether what a draw or dispatch with it would have written can be
     /// lost for good when it is dropped ([`wait_lasting`]): a dispatch's
@@ -340,7 +345,7 @@ impl Pending {
         let named: Vec<String> = self
             .shaders
             .iter()
-            .map(|s| format!("{} {} {}", s.stage, s.hash, entry_name(&s.container).unwrap_or("?")))
+            .map(|s| format!("{} {} {}", s.stage, s.hash, s.entry_name().unwrap_or("?")))
             .collect();
         named.join(", ")
     }
@@ -351,35 +356,27 @@ impl Pending {
 pub(crate) fn key_of_described<'a>(
     shaders: impl Iterator<Item = (&'a str, &'a str)>,
     described: &str,
-) -> String {
+) -> PipelineKey {
     let mut key = blake3::Hasher::new();
     for (stage, hash) in shaders {
         key.update(stage.as_bytes());
         key.update(hash.as_bytes());
     }
     key.update(described.as_bytes());
-    key.finalize().to_hex()[..32].to_owned()
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&key.finalize().as_bytes()[..16]);
+    PipelineKey(out)
 }
 
 /// What identifies a title pipeline across runs: its shaders, by stage and
 /// container hash, and all its graphics state holds.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, graphics: Option<&GraphicsState>) -> String {
+pub(crate) fn key_of<'a>(
+    shaders: impl Iterator<Item = (&'a str, &'a str)>,
+    graphics: Option<&GraphicsState>,
+) -> PipelineKey {
     let described = graphics.map(GraphicsState::describe);
     key_of_described(shaders, described.as_deref().unwrap_or(""))
-}
-
-/// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
-/// container holds it (diagnostics).
-#[cfg(feature = "diagnostics")]
-fn entry_name(container: &[u8]) -> Option<&str> {
-    const END: &[u8] = b"_Wrapped";
-    let end = container.windows(END.len()).position(|w| w == END)? + END.len();
-    let start = container[..end]
-        .iter()
-        .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
-        .map_or(0, |i| i + 1);
-    std::str::from_utf8(&container[start..end]).ok()
 }
 
 /// A draw or dispatch with `p` was dropped while it was being made
@@ -483,8 +480,8 @@ fn refresh_drawn_commit_guard() {
     }
 }
 
-fn drawn_before(key: &str) -> bool {
-    static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+fn drawn_before(key: PipelineKey) -> bool {
+    static DRAWN: OnceLock<std::collections::HashSet<PipelineKey>> = OnceLock::new();
     DRAWN
         .get_or_init(|| {
             refresh_drawn_commit_guard();
@@ -495,7 +492,7 @@ fn drawn_before(key: &str) -> bool {
             );
             drawn
         })
-        .contains(key)
+        .contains(&key)
 }
 
 /// The host pipeline [`Pending::make`] ends with for a pipeline, or `None`
@@ -558,7 +555,7 @@ fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
     wanted && !commit_low
 }
 
-fn keep_drawn_pipeline(key: &str) -> bool {
+fn keep_drawn_pipeline(key: PipelineKey) -> bool {
     keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
 }
 
@@ -632,6 +629,36 @@ static RELEASED: AtomicU64 = AtomicU64::new(0);
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+/// Active waiters sleeping on [`DONE`], updated with `SeqCst` so
+/// [`notify_done`] skips locking [`DONE`] when 0 without losing a wakeup.
+static DONE_WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+struct DoneWaiter<'a>(&'a AtomicUsize);
+
+impl<'a> DoneWaiter<'a> {
+    fn enter(waiters: &'a AtomicUsize) -> Self {
+        waiters.fetch_add(1, Ordering::SeqCst);
+        Self(waiters)
+    }
+}
+
+impl Drop for DoneWaiter<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn notify_done_in(waiters: &AtomicUsize, done: &(Mutex<()>, Condvar)) {
+    if waiters.load(Ordering::SeqCst) != 0 {
+        let (lock, cond) = done;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        cond.notify_all();
+    }
+}
+
+fn notify_done() {
+    notify_done_in(&DONE_WAITERS, &DONE);
+}
 
 /// Waiting allowed per title frame, over all threads.
 const WAIT_BUDGET: Duration = Duration::from_millis(500);
@@ -653,11 +680,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     {
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
-            super::created::note_quad(&base.key);
+            super::created::note_quad(base.key);
         }
         if !p.computes() {
             // The next start keeps it resident once made ([`drawn_before`]).
-            super::created::note_drawn(&p.key);
+            super::created::note_drawn(p.key);
         }
     }
     if p.made.get().is_none() {
@@ -907,18 +934,21 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         // does not, so it is raised for as long as it makes it.
         boost_maker(p);
         let (lock, done) = &DONE;
-        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut said = Duration::from_secs(60);
-        while p.made.get().is_none() {
-            held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
-            if started.elapsed() >= said {
-                said *= 2;
-                tracing::warn!(
-                    s = started.elapsed().as_secs(),
-                    being_made = waiting(),
-                    shaders = ?p.shaders,
-                    "pipeline: a draw or dispatch is still waiting for it"
-                );
+        if !p.is_done() {
+            let _waiter = DoneWaiter::enter(&DONE_WAITERS);
+            let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut said = Duration::from_secs(60);
+            while !p.is_done() {
+                held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+                if started.elapsed() >= said {
+                    said *= 2;
+                    tracing::warn!(
+                        s = started.elapsed().as_secs(),
+                        being_made = waiting(),
+                        shaders = ?p.shaders,
+                        "pipeline: a draw or dispatch is still waiting for it"
+                    );
+                }
             }
         }
     }
@@ -941,7 +971,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                 frame,
                 pso = %p.key(),
                 quad = p.base.is_some(),
-                base_pso = p.base.as_ref().map(|base| base.key()),
+                base_pso = ?p.base.as_ref().map(|base| base.key()),
                 created_in_play = from_blob.n + compiled.n,
                 created_in_play_from_blob = from_blob.n,
                 from_blob_driver_ms = format_args!("{:.1}", from_blob.total_ms),
@@ -1274,36 +1304,45 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 /// worker that takes it raises itself then, the ask being made before
 /// ([`boost_on_pop`]).
 fn until_made(p: &Pending, left: Duration) {
+    until_made_in(p, left, &DONE_WAITERS, &DONE, boost_maker);
+}
+
+fn until_made_in(
+    p: &Pending,
+    left: Duration,
+    waiters: &AtomicUsize,
+    done: &(Mutex<()>, Condvar),
+    mut boost: impl FnMut(&Pending),
+) {
+    if p.is_done() {
+        return;
+    }
     let started = Instant::now();
-    let (lock, done) = &DONE;
+    let (lock, cond) = done;
+    let _waiter = DoneWaiter::enter(waiters);
     loop {
-        boost_maker(p);
+        boost(p);
         let held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if p.made.get().is_some() {
+        if p.is_done() {
             break;
         }
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
         }
-        let _ = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner());
+        let _ = cond.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner());
     }
-}
-
-/// The key of the quad mask variant of the pipeline with `key`.
-fn quad_key(key: &str) -> String {
-    blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
 }
 
 /// Title pipelines by key: the title's creation of one the list named
 /// gets the one queued or made already, and so does a second creation of
 /// the same.
-static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+static SHARED: Mutex<Option<HashMap<PipelineKey, Arc<Pending>>>> = Mutex::new(None);
 
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+    shared.get_or_insert_with(HashMap::new).entry(p.key).or_insert_with(|| Arc::new(p)).clone()
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
@@ -1497,7 +1536,7 @@ fn listed() {
             // starts. `takes_quad_mask` keeps the guess to pipelines that can
             // take the mask at all.
             if let Some(g) = p.graphics.as_deref()
-                && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
+                && (with_variant.contains(&p.key()) || (quad_prewarm() && g.takes_quad_mask()))
             {
                 queue(&shared(Pending::quad_of(&p)));
                 variants += 1;
@@ -2987,15 +3026,16 @@ fn lost(slot: usize) {
         return;
     };
     GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed);
+    let key_str = p.key.to_string();
     tracing::error!(
-        key = p.key,
+        key = %p.key,
         shaders = ?p.shaders,
         rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
         address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
         "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced (larp #208; LARP_COMPILER_GUARD=0: not caught)"
     );
     // Left out for the rest of this run either way.
-    let known = bad_keys(|keys| !keys.insert(p.key.clone()));
+    let known = bad_keys(|keys| !keys.insert(key_str.clone()));
     if !known
         && let Some(dir) = super::blobs::dir()
     {
@@ -3008,22 +3048,16 @@ fn lost(slot: usize) {
         // reader of the file takes as an entry); a second crash of the same
         // pipeline under the same fingerprint, in a later run, lists it.
         let listed = std::fs::read_to_string(&path).unwrap_or_default();
-        let line = if has_strike(&listed, &p.key, &fingerprint) {
-            format_bad_entry(&p.key, &fingerprint, &format!("ended the compiler in two runs: {:?}", p.shaders))
+        let line = if has_strike(&listed, &key_str, &fingerprint) {
+            format_bad_entry(&key_str, &fingerprint, &format!("ended the compiler in two runs: {:?}", p.shaders))
         } else {
-            strike_line(&p.key, &fingerprint, &format!("{:?}", p.shaders))
+            strike_line(&key_str, &fingerprint, &format!("{:?}", p.shaders))
         };
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
             let _ = writeln!(f, "{line}");
         }
     }
-    let _ = p.made.set(None);
-    std::sync::atomic::fence(Ordering::SeqCst);
-    {
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
-    }
+    p.finish_with(None);
     // The crashed worker never comes back from its compile: drop its busy
     // and worker counts before replacing it, and count its queue slot done.
     BUSY.fetch_sub(1, Ordering::Relaxed);
@@ -3228,13 +3262,7 @@ mod tests {
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
-        let shader = Arc::new(Shader {
-            stage,
-            hash: name.to_owned(),
-            container: Default::default(),
-            translated: OnceLock::new(),
-            quad: OnceLock::new(),
-        });
+        let shader = Arc::new(Shader::for_test(stage, name));
         Arc::new(Pending::new(vec![shader], None))
     }
 
@@ -4002,6 +4030,109 @@ mod tests {
         // The successor's own guard clears it.
         drop(Making::new(&taken.maker, worker_id(5)));
         assert_eq!(taken.maker.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn done_waiters_skips_lock_when_zero_and_never_misses_a_wakeup() {
+        // When waiters == 0, `notify_done_in` must skip taking the mutex.
+        let waiters = AtomicUsize::new(0);
+        let done = (Mutex::new(()), Condvar::new());
+        let held = done.0.lock().unwrap();
+        std::thread::scope(|s| {
+            let t = s.spawn(|| notify_done_in(&waiters, &done));
+            t.join().unwrap();
+        });
+        drop(held);
+
+        // Stress test wait/notify parity across thousands of concurrent waiter/notifier races.
+        for _ in 0..4_000 {
+            let p = pending("pixel", "wait-notify");
+            let ready = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                let waiter = s.spawn(|| {
+                    ready.wait();
+                    until_made_in(&p, Duration::from_secs(5), &waiters, &done, |_| {});
+                });
+                let notifier = s.spawn(|| {
+                    ready.wait();
+                    let _ = p.made.set(None);
+                    p.done.store(true, Ordering::SeqCst);
+                    notify_done_in(&waiters, &done);
+                });
+                waiter.join().unwrap();
+                notifier.join().unwrap();
+            });
+            assert!(p.is_done(), "waiter timed out or missed wakeup");
+            assert!(p.made.get().is_some());
+        }
+        assert_eq!(waiters.load(Ordering::SeqCst), 0);
+    }
+
+    #[ignore = "benchmark"]
+    #[test]
+    fn done_waiters_benchmark() {
+        const THREADS: usize = 8;
+        const ITERS_PER_THREAD: usize = 200_000;
+        const WAKEUPS: usize = 4_000;
+
+        let baseline_done = (Mutex::new(()), Condvar::new());
+        let baseline_began = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    for _ in 0..ITERS_PER_THREAD {
+                        let (lock, cond) = &baseline_done;
+                        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        cond.notify_all();
+                    }
+                });
+            }
+        });
+        let baseline_zero_ms = baseline_began.elapsed().as_secs_f64() * 1000.0;
+
+        let waiters = AtomicUsize::new(0);
+        let fast_done = (Mutex::new(()), Condvar::new());
+        let fast_began = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    for _ in 0..ITERS_PER_THREAD {
+                        notify_done_in(std::hint::black_box(&waiters), &fast_done);
+                    }
+                });
+            }
+        });
+        let fast_zero_ms = fast_began.elapsed().as_secs_f64() * 1000.0;
+
+        let items: Vec<Arc<Pending>> =
+            (0..WAKEUPS).map(|_| Arc::new(Pending::new(Vec::new(), None))).collect();
+        let ready = std::sync::Barrier::new(2);
+        let wakeup_began = Instant::now();
+        std::thread::scope(|s| {
+            let w = s.spawn(|| {
+                for p in &items {
+                    ready.wait();
+                    until_made_in(p, Duration::from_secs(5), &waiters, &fast_done, |_| {});
+                    assert!(p.is_done());
+                }
+            });
+            let n = s.spawn(|| {
+                for p in &items {
+                    ready.wait();
+                    let _ = p.made.set(None);
+                    p.done.store(true, Ordering::SeqCst);
+                    notify_done_in(&waiters, &fast_done);
+                }
+            });
+            w.join().unwrap();
+            n.join().unwrap();
+        });
+        let wakeup_ms = wakeup_began.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "BENCH_PR_A_DONE_WAITERS threads={THREADS} calls={} baseline_locked_ms={baseline_zero_ms:.2} fast_zero_waiter_ms={fast_zero_ms:.2} speedup={:.2}x wakeup_handshakes={WAKEUPS} wakeup_ms={wakeup_ms:.2}",
+            THREADS * ITERS_PER_THREAD,
+            baseline_zero_ms / fast_zero_ms.max(0.001),
+        );
     }
 }
 

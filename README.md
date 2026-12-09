@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>GTA VI (Xbox Series S|X) için düşük ve orta segment Linux / Proton / vkd3d-proton sistemlerde maksimum akıcılık, görsel doğruluk ve yerel Libadwaita başlatıcı</strong><br/>
-  Taban: <a href="https://github.com/larpcity/larp/releases/tag/v1.3.0"><code>larpcity/larp v1.3.0</code></a> • Ana Dal: <code>rtx3060-linux</code> (Build v9 — v1.3.0 + GPU Fast-Path) • Eski Yedek: <code>backup-v1.2.6-rc2</code>
+  Taban: <a href="https://github.com/larpcity/larp/releases/tag/v1.3.0"><code>larpcity/larp v1.3.0</code></a> • Ana Dal: <code>rtx3060-linux</code> (Build v10 — v1.3.0 + GPU RT + Stutter/VRAM) • Eski Yedek: <code>backup-v1.2.6-rc2</code>
 </p>
 
 ---
@@ -32,7 +32,12 @@
 - **Yerel Linux Discord Rich Presence:** Sıfır ek paketli Unix IPC (`discord-ipc-0..9`) — oynarken canlı oyun durumu, FPS, DLSS modu, FG 2× ve geçen süreyi gösterir.
 - **A/B Benchmark & Salt-Okunur Önbellek İnceleyici:** `work/ab-runs/*.log` ve `play.log` kayıtlarını saf oynanış fark tablosuyla karşılaştırır; `~/.cache/larp/` disk kullanımını hiçbir dosyayı silmeden gösterir.
 
-### 2. Motor & Shader Optimizasyonları (Build v9 — Resmî `v1.3.0` Final + 19.073 Shader'da 0 Panic)
+### 2. Motor & Shader Optimizasyonları (Build v10 — Resmî `v1.3.0` Final + `Cache: NONE` GPU RT & Stutter/VRAM Paketi)
+- **Build v10 Yenilikleri (`Cache: NONE` — mevcut 19K shader önbelleği %100 korunur):**
+  - **Sertleştirilmiş `#3765` (GPU RT & Gölge Hızlandırma):** Tüm 386 `RayQuery` çağrısında `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`RAY_FLAG_FORCE_OPAQUE` / `force_opaque()` korunarak) + vektörize `trace_shadow_rays.hlsli` (53 güncellenmiş `.compute.dxil`, 0 oyun shader önbelleği kaybı)
+  - **Sertleştirilmiş `#3728` Güvenli Çekirdek + `92d7ec7`:** Buffer descriptor yazımlarında gereksiz `mark_changed` atlama, kilitsiz `is_buffer` bitmap'i ve sıfır-tahsisli yerinde global bariyer tekilleştirme (`FULL` birleştirme + `orders_indirect`)
+  - **CPU Kayıt & Kilit Azaltma:** Çizim durumu tekilleştirme (`State::set_again` tam sıfırlamalı), `stated_many`, TLS izleme, `shadow::KEPT` 16→32 MTF, kilitsiz chunk-stealing `WideBatch` (`ChunkDone` RAII) ve kilitsiz `DONE_WAITERS` / `HEAP_NONEMPTY` / `order.every_run` hızlı yolu (Wine `Method::Pipeline` uyumu korunarak)
+  - **Stutter & 16 GB RAM / VRAM Sertleştirmesi:** Bütçeli reaper (`REAPER_ENTRY_BUDGET=4096`) + `ReaperBatch` TLS yeniden kullanımı, boşta allocator budama (`allocators::trim_idle`), 112 MiB tavanlı `HostList` yedek havuzu, `ownedslab` free-list, 512-byte hizalı staging (`#4042` ReBAR korunarak), `PlacedPin` + atomik `epoch` TLS önbelleği, `KeptSlots<T>` ve bellek sızıntısı fix'leri (`JOURNAL`/`FILLED`/`LAST_SET`, kalıcı yazım sonrası container serbest bırakma)
 - **Resmî `v1.3.0` Final (`Cache: NONE`):**
   - **`#3838`:** Streamline DLSS Frame Generation araç tamponu/tekerlek titreme (flicker) fix'i (`DLSS-G` kamerayı tekrar alır)
   - **`#3844` / `#4031` & `#3546`:** ~30 dakika sonrası descriptor table `index out of bounds` crash fix'i ve `rectangles()` `u64` vertex taşma koruması
@@ -92,7 +97,7 @@ bash linux/build.sh
 bash rtx3060-linux/install-desktop.sh
 ./rtx3060-linux/tuxlarp
 ```
-1. İlk kurulumda **`Otomatik Kur / Onar`** tuşuna basın *(resmî `v1.3.0` Linux DLSS/Streamline/MFG DLL'lerini ve Build v9 dosyalarını otomatik kurar)*.
+1. İlk kurulumda **`Otomatik Kur / Onar`** tuşuna basın *(resmî `v1.3.0` Linux DLSS/Streamline/MFG DLL'lerini ve Build v10 dosyalarını otomatik kurar)*.
 2. **Grafik** sekmesinden `RTX 3060 Dengeli Görsel + FPS` veya `Yüksek FPS` presetini seçip uygulayın.
 3. **Başlat** sekmesinden DLSS modunuzu seçip **`Oyunu Başlat`**'a tıklayın.
 
@@ -102,7 +107,7 @@ bash rtx3060-linux/install-desktop.sh
 ---
 
 ## Kaynaklar & Teşekkür (Credits)
-- **Upstream Çekirdek:** [larpcity/larp](https://github.com/larpcity/larp) (`GPL-3.0-or-later`) ve katkıda bulunan tüm PR geliştiricileri (`#432`, `#484`, `#521`, `#772`, `#995`, `#1209`, `#1229`, `#1444`, `#1733`, `#1881`, `#2004`, `#2131`, `#2180`, `#2253`, `#2335`, `#2420`, `#2640`, `#2941`, `#3010`, `#3091`, `#3092`, `#3096`, `#3099`, `#3118`, `#3121`, `#3249`, `#3251`, `#3354`, `#3497`, `#3634`, `#3670`, `#3720`, `#3740`, `#3813`, `#3832`, `#3883`, `#3887`, `#3900`, `#3906`, `#3908`, `#3945`, `#3951`, `#3958`, `#3986`, `#3987`, `#4021`, `#4042`, `#4059`, `#4083`, `#4176`, `#4178`, `#4181`, `#4193`, `#4195`, `#4196`, `#4212`, `#4219`, `#4230`, `#4234`, `#4237`).
+- **Upstream Çekirdek:** [larpcity/larp](https://github.com/larpcity/larp) (`GPL-3.0-or-later`) ve katkıda bulunan tüm PR geliştiricileri (`#432`, `#484`, `#521`, `#772`, `#995`, `#1209`, `#1229`, `#1444`, `#1733`, `#1881`, `#2004`, `#2131`, `#2180`, `#2253`, `#2335`, `#2420`, `#2640`, `#2941`, `#3010`, `#3091`, `#3092`, `#3096`, `#3099`, `#3118`, `#3121`, `#3249`, `#3251`, `#3354`, `#3497`, `#3634`, `#3670`, `#3720`, `#3728`, `#3740`, `#3765`, `#3813`, `#3832`, `#3883`, `#3887`, `#3900`, `#3906`, `#3908`, `#3945`, `#3951`, `#3958`, `#3986`, `#3987`, `#4021`, `#4042`, `#4059`, `#4083`, `#4176`, `#4178`, `#4181`, `#4193`, `#4195`, `#4196`, `#4212`, `#4219`, `#4230`, `#4234`, `#4237`).
 - **Linux Çalıştırma Katmanı:** Valve Proton / GE-Proton & `vkd3d-proton`.
 - **Upscaling & Frame Generation:** NVIDIA DLSS & Streamline SDK (kullanıcı kurulumunda resmî paketlerden otomatik çekilir).
 

@@ -1888,10 +1888,16 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     drop(copies);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
+    let mut retired_up = Vec::new();
+    let mut retired_bytes: usize = 0;
     for q in batch.queued {
         if let PieceBuffer::Own(buf) = q.source {
-            crate::host::retire(buf);
+            retired_bytes = retired_bytes.saturating_add(usize::try_from(q.len).unwrap_or(usize::MAX));
+            retired_up.push(buf);
         }
+    }
+    if !retired_up.is_empty() {
+        crate::host::retire_release_many(retired_up.len(), retired_bytes, retired_up);
     }
 }
 

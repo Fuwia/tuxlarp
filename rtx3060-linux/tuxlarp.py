@@ -77,7 +77,7 @@ AB_RUNS_CANDIDATES = [
 ]
 
 RUNTIME_PROFILES: list[tuple[str, str, str]] = [
-    ("v130", "v1.3.0 — Build v9 — GPU Fast-Path (Yeni)", "Resmî v1.3.0 (#3838 Streamline FG, #3844 crash fix, AMD FSR) + GPU Fast-Path + CPU/VRAM paketi"),
+    ("v130", "v1.3.0 — Build v10 — GPU RT + Stutter/VRAM (Yeni)", "Resmî v1.3.0 + GPU Fast-Path + #3765 RT Skip-Procedural + CPU/VRAM/Stutter paketi (Cache: NONE)"),
     ("rc2", "v1.2.6-rc.2 — Build v3 (Eski Yedek)", "Tek tıkla eski kararlı sürüme dönüş (Fast-Path otomatik kapalı)"),
     ("custom", "Özel Runtime Klasörü", "Ayarlar sekmesinden belirlenen klasör"),
 ]
@@ -154,7 +154,7 @@ QUICK_TWEAK_SPECS: list[tuple[str, str, str, list[tuple[str, str]]]] = [
     ),
 ]
 
-# Updated replacement shaders from Build v2 + v3/v4/v5/v6 (34 total)
+# Updated replacement shaders from Build v2 + v3..v6 + v10 #3765 (57 total)
 CUSTOM_DXIL_HASHES = [
     # Build v2: shadow fixes (#3121, #2941, #3096, #3958)
     "002e93a6cc2aa355", "07c93bfb77fecebb", "0e64f14fae060d04", "191ecaed66eea3b1",
@@ -167,6 +167,13 @@ CUSTOM_DXIL_HASHES = [
     "a74a0746279f960d", "aeb93e0888250bd3", "afeea48bbb9913ad", "b58eb3ca6ee46427",
     "be59cd593738e557", "ca91c1392fd098a4", "d5f6125b52723fc9", "e8c962358d862e3f",
     "f22a76fcb967ee59", "f76abe011ea678b3",
+    # Build v10: RT RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES + vectorized shadow rays (#3765, 23 new + 30 updated above = 53 rebuilt)
+    "02737aba304c298a", "0873f80dd84a3c5c", "1250dc0656b3c091", "32ed072b9f845048",
+    "43ce3255529b200a", "47c46db387f30d7e", "4e816e1ef600ddcf", "51ada146938b49a2",
+    "559d9f0184e15fe3", "5f13c9550dc4ab39", "645f920002a6a43f", "693d1d787d4a22eb",
+    "7ec122fc9eedf367", "9ad3577822ed8af2", "be1e7049f0bd75d0", "c2d3fdeffa839418",
+    "c44697c4f620d86e", "caf96a3229145fa6", "d50c03da6d935d87", "e9c39e7efe3c508d",
+    "f607780aa8e502d0", "fb515ca95d694c18", "ffd9788ba9fec033",
 ]
 
 
@@ -1785,12 +1792,12 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         run_sh = rt / "linux/run.sh"
         if exe.is_file() and shadow_dxil.is_file() and run_sh.is_file():
             mb = exe.stat().st_size / (1024 * 1024)
-            prof_tag = "v1.3.0 Build v9" if self.selected_runtime_profile() == "v130" else (
+            prof_tag = "v1.3.0 Build v10" if self.selected_runtime_profile() == "v130" else (
                 "v1.2.6-rc.2 Build v3 Yedek" if self.selected_runtime_profile() == "rc2" else rt.name
             )
             self._set_row_status(self.row_binary, "ok", f"Hazır ({prof_tag}) — larp.exe ({mb:.1f} MiB) + shader-replace + linux/run.sh")
         else:
-            self._set_row_status(self.row_binary, "err", "Eksik — 'Otomatik Kur' ile v1.3.0 runtime + Build v9 yerleştirin")
+            self._set_row_status(self.row_binary, "err", "Eksik — 'Otomatik Kur' ile v1.3.0 runtime + Build v10 yerleştirin")
 
         # 5) settings.ini
         vals, has_bak = read_ini_values()
@@ -1872,7 +1879,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         if self.busy_setup or self.game_proc is not None:
             return
         if self.selected_runtime_profile() == "rc2":
-            self.toast("Eski Build v3 yedeği korunur; Otomatik Kur için 'v1.3.0 — Build v9' seçin")
+            self.toast("Eski Build v3 yedeği korunur; Otomatik Kur için 'v1.3.0 — Build v10' seçin")
             return
         self.busy_setup = True
         self.setup_btn.set_sensitive(False)
@@ -1894,7 +1901,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
 
         def worker() -> None:
             try:
-                self.append_log(f"=== TuxLARP Otomatik Kurulum (v1.3.0 / Build v9) ===\nHedef runtime: {rt}\n\n", clear=True)
+                self.append_log(f"=== TuxLARP Otomatik Kurulum (v1.3.0 / Build v10) ===\nHedef runtime: {rt}\n\n", clear=True)
                 rt.mkdir(parents=True, exist_ok=True)
 
                 need_full_pack = not (
@@ -1967,7 +1974,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
                             linked += 1
                     self.append_log(f"2/4) ~/.local/share/larp/dlss kontrol edildi ({linked} yeni DLL kopyalandı).\n")
 
-                # Step 3: Atomically overlay locally compiled Build v9 larp.exe + updated DXILs + v1.3.0 linux/{run,common}.sh
+                # Step 3: Atomically overlay locally compiled Build v10 larp.exe + updated DXILs + v1.3.0 linux/{run,common}.sh
                 built_exe = REPO_ROOT / "target/x86_64-pc-windows-msvc/release/larp.exe"
                 built_shaders = REPO_ROOT / "target/shader-replace"
                 for sh_name in ("run.sh", "common.sh"):
@@ -1986,7 +1993,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
                                     dst = rt / "bin/shader-replace" / sub / f"{h}.compute.dxil"
                                     atomic_copy(src, dst)
                                     copied_dxil += 1
-                    self.append_log(f"3/4) Özel Build v9 (v1.3.0) larp.exe, {copied_dxil} güncellenmiş gölge/RT DXIL ve F10-uyumlu linux/{{run,common}}.sh atomik olarak yerleştirildi.\n")
+                    self.append_log(f"3/4) Özel Build v10 (v1.3.0) larp.exe, {copied_dxil} güncellenmiş gölge/RT DXIL ve F10-uyumlu linux/{{run,common}}.sh atomik olarak yerleştirildi.\n")
                 else:
                     self.append_log("3/4) Yerel derlenmiş target/.../larp.exe bulunamadı (mevcut bin/larp.exe korundu; derlemek için 'bash linux/build.sh').\n")
 
