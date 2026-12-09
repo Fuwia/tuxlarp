@@ -1896,6 +1896,8 @@ struct Store<T = Arc<Hosted>> {
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
+    /// Running sum of bytes in `going` (maintained by `push_going` / `prune_going`).
+    going_bytes: u64,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
@@ -1911,6 +1913,7 @@ impl<T> Default for Store<T> {
             tick: 0,
             kept_bytes: 0,
             going: VecDeque::new(),
+            going_bytes: 0,
             looked: None,
             limit: 0,
         }
@@ -1920,6 +1923,25 @@ impl<T> Default for Store<T> {
 impl<T: StoreTexture> Store<T> {
     fn sync_flags(&self) {
         KEPT_NONEMPTY.store(!self.kept.is_empty(), Relaxed);
+    }
+
+    #[inline]
+    fn push_going(&mut self, started: u64, frame: u64, bytes: u64) {
+        self.going.push_back((started, frame, bytes));
+        self.going_bytes = self.going_bytes.saturating_add(bytes);
+    }
+
+    /// Removes completed retirements from the FIFO prefix. Submission serials and
+    /// frame numbers are monotonic, so a pending front entry means no later
+    /// entry can have expired yet.
+    fn prune_going(&mut self, finished: u64, frame: u64) {
+        while let Some(&(started, at, bytes)) = self.going.front() {
+            if finished < started || frame < at.saturating_add(GOING_FRAMES) {
+                break;
+            }
+            self.going.pop_front();
+            self.going_bytes = self.going_bytes.saturating_sub(bytes);
+        }
     }
 
     fn insert_entry(&mut self, name: Name, stored: Stored<T>) -> Option<Stored<T>> {
@@ -1955,7 +1977,7 @@ impl<T: StoreTexture> Store<T> {
             if let Some(s) = self.remove_entry(candidate) {
                 self.kept.remove(&s.since);
                 self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-                self.going.push_back((started, frame, s.bytes));
+                self.push_going(started, frame, s.bytes);
                 add(SUPERSEDED, 1);
                 evicted.push(s);
             }
@@ -2064,7 +2086,7 @@ impl<T: StoreTexture> Store<T> {
             if let Some(removed) = self.remove_entry(name) {
                 evicted.push(removed);
             }
-            self.going.push_back((inputs.started, inputs.frame, bytes));
+            self.push_going(inputs.started, inputs.frame, bytes);
             add(SUPERSEDED, 1);
             return false;
         }
@@ -2090,6 +2112,9 @@ impl<T: StoreTexture> Store<T> {
     /// was skipped before lock acquisition and must be retried.
     fn trim(&mut self, inputs: &TrimInputs, evicted: &mut Vec<Stored<T>>) -> bool {
         if self.kept.is_empty() {
+            if !self.going.is_empty() {
+                self.prune_going(inputs.finished, inputs.frame);
+            }
             self.sync_flags();
             return false;
         }
@@ -2105,8 +2130,7 @@ impl<T: StoreTexture> Store<T> {
         };
         self.looked = Some(inputs.frame);
         LAST_TRIM_FRAME.store(inputs.frame, Relaxed);
-        self.going
-            .retain(|&(started, at, _)| inputs.finished < started || inputs.frame < at + GOING_FRAMES);
+        self.prune_going(inputs.finished, inputs.frame);
         let Some(f) = figures else {
             premise(KEPT_NO_BUDGET, || {
                 "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
@@ -2119,7 +2143,6 @@ impl<T: StoreTexture> Store<T> {
         };
         self.limit = kept_limit(Some(f.target()), kept_cap());
         self.trim_to_limit(inputs.frame, inputs.started, evicted);
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             self.sync_flags();
@@ -2129,7 +2152,7 @@ impl<T: StoreTexture> Store<T> {
             self.sync_flags();
             return false;
         };
-        let mut free = heaps.saturating_sub(taken) + going;
+        let mut free = heaps.saturating_sub(taken).saturating_add(self.going_bytes);
         while free < asked {
             let Some(bytes) = self.drop_oldest(inputs.frame, inputs.started, evicted) else { break };
             free += bytes;
@@ -2153,7 +2176,7 @@ impl<T: StoreTexture> Store<T> {
         let s = self.remove_entry(name)?;
         let bytes = s.bytes;
         self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
-        self.going.push_back((started, frame, bytes));
+        self.push_going(started, frame, bytes);
         add(DROPPED, 1);
         add(DROPPED_BYTES, bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);

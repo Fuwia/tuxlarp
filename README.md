@@ -1,14 +1,33 @@
 # LARP — RTX 3060 12 GB + Ryzen 5 3600 + 16 GB RAM (Linux) Optimize Sürümü
 
-Bu depo, resmî [larpcity/larp](https://github.com/larpcity/larp) **`v1.3.0-linux-rc.1`** (`fcd3dfe`) sürümünün; **Linux + NVIDIA RTX 3060 12 GB (Ampere SM 8.6) + Ryzen 5 3600 (6C/12T) + 16 GB DDR4 RAM** donanımında **GTA VI (Xbox Series S profili)** için baştan sona optimize edilmiş özel fork'udur (**Build v6**: `v1.3.0-linux-rc.1` tabanı + Build v3/v4/v5 yamaları + **8 yeni `Cache: NONE` PR** + **`Tuxlarp` v2 3-Sekmeli Libadwaita Arayüzü**).
+Bu depo, resmî [larpcity/larp](https://github.com/larpcity/larp) **`v1.3.0-linux-rc.1`** (`fcd3dfe`) sürümünün; **Linux + NVIDIA RTX 3060 12 GB (Ampere SM 8.6) + Ryzen 5 3600 (6C/12T) + 16 GB DDR4 RAM** donanımında **GTA VI (Xbox Series S profili)** için baştan sona optimize edilmiş özel fork'udur (**Build v7**: `v1.3.0-linux-rc.1` tabanı + Build v3–v6 yamaları + **Sertleştirilmiş `#3945` GPU bariyer/kuyruk paketi + 256-bit AVX2 BCPack `#1881` + 5 CPU kayıt PR'ı + `settings.ini` 60 FPS & `-1,5` netlik düzeltmeleri** — **%100 `Cache: NONE`**).
 
 > - Eski `v1.2.6-linux-rc.2` (Build v3) yedeği `backup-v1.2.6-rc2` dalında korunur; **`Tuxlarp`** içindeki **Runtime Sürümü** seçicisinden tek tıkla eski sürüme dönebilirsiniz.
 > - Resmî upstream `v1.3.0-linux-rc.1` belgesi için: [`README.upstream.md`](README.upstream.md)
 
 Ana hedefler:
-1. **Sürüş stutter'ını kesmek** (CPU `preparing` sıçramalarını, `>100 ms` / `>250 ms` donmaları, arşiv okuma darboğazlarını ve 16 GB RAM/zram baskısını ortadan kaldırmak).
+1. **Sürüş stutter'ını kesmek** (CPU `preparing` sıçramalarını, `>100 ms` / `>250 ms` donmaları, arşiv/BCPack okuma darboğazlarını ve 16 GB RAM/zram baskısını ortadan kaldırmak).
 2. **Linux + NVIDIA görsel bozulmalarını düzeltmek** (güneş/yerel ışık kareli gölgeleri, ıslak yüzey kırmızı/pembe parıltısı `#3249`, küp yansıma kırmızı parıltıları `#2180`, araç boyası 4×4 SSR kareleri `#4059`, kalibresiz HDR sharpening haleleri).
 3. **DLSS Performance (`960×544`) yerine DLSS Quality (`1280×720 → 1920×1080`)** ile görüntüyü belirgin biçimde netleştirip akıcı oynanışı ve **araç yoğunluğunu hiç düşürmeden** korumak.
+
+---
+
+## Build v7 Yenilikleri (%100 `Cache: NONE` Saf Performans Paketi + `settings.ini` Düzeltmeleri)
+
+Build v6 üzerine **sıfır shader/pipeline önbellek yeniden derlemesi (`Cache: NONE`)** ile eklenen saf performans yükseltmeleri *(Build v7 canlı A/B FPS/stutter farkı ayrıca ölçülecektir)*:
+- **Sertleştirilmiş `#3945` GPU Kuyruk, Bariyer & Kart Shader Paketi (`queue.rs`, `host.rs`, `barriers.rs`, `indirect.rs`, `list.rs`, `sparse.rs`, `readbacks.rs`, `dlssfg.rs`, `mvfg.*`):**
+  - Hazır kuyruk koşularını birleştirir (`Held::Value` sıralama korumasıyla sertleştirilmiş), yeni dokularda gereksiz kuyruk-arası beklemeleri atlar, küresel NULL UAV bariyerleri yerine hedefli `D3D12_BARRIER_TYPE_BUFFER` / `uav_barrier_for` kullanır, `CARD_COMPARE_WIDE`/`CARD_FETCH` kart shader'larını `uint4` vektörleştirir ve DLSS-FG bariyerlerini toplulaştırır.
+- **256-bit AVX2 SIMD BCPack Sıkıştırma Açma (`#1881`):**
+  - Ryzen 5 3600 Zen 2 tam genişlikli 256-bit AVX2 ile `larp-formats/src/bcpack.rs` rANS sıkıştırma açmayı hızlandırır (Build v3 `#3906` 16 MiB TLS scratch havuzu korunarak, sıfır yeni crate).
+- **5'li CPU Çizim Kaydı & Bellek Hızlı Yol Paketi (`#1229`, `#1733`, `#1209`, `#4083`, `#2131`):**
+  - `#1229`: Kilitsiz `mirror_sampler_fast`, 64-girişli TLS seqlock `REFRESH_CACHE`, `kept_pipelines` tekilleştirme, tekil 32B descriptor çözümü ve `root_srv`'de COM `GetGPUVirtualAddress()` atlama.
+  - `#1733`: 64 `SHARED` placed-view şeridinde okuma-öncelikli `RwLock` + `shadow::KEPT` TLS `4→16`.
+  - `#1209`: 64-bit hash `ViewIndex` (tekrarlı `View` kopyalarını kaldırır), `#4083`: kilitsiz bounded TLS `READY_SCRATCH`, `#2131`: `O(expired)` `prune_going` + önbellekli `going_bytes`.
+- **Canlı `play.log` Teşhisiyle Bulunan 3 `settings.ini` Düzeltmesi + Görsel Kayıpsız GPU Ayarları:**
+  - **`frame_rate = 60`:** `LARP_RESPECT_INI=1` açıkken `settings.ini`'deki eski `30` FPS sınırına düşmeyi engeller.
+  - **`texture_level_bias = default` (`-1,5`):** Series S'in yerel keskin `-1,5` mip bias'ını geri kazandırır (önceki `-0,5` dokuları +1 mip bulanıklaştırıyordu — **0 ms** ücretsiz netlik artışı!).
+  - **`volumetrics_lighting_quality = low`:** Hem `Quality` hem `Balanced` profilinde Series S varsayılanı korunur (`Balanced`'taki `medium` gerilemesi giderildi).
+  - **Görsel kayıpsız ekler (`When::Now`):** `reflex = boost` (P-state saat düşüşünü önler), `lens_flares_screen_res_div_exponent = 2`, `shadow_alpha_tinted_shadows = off`, `map_msaa = off` + `Tuxlarp` Tab 2'de isteğe bağlı `Ağaç/Su Tessellation` hızlı ayarları ve `linux-16gb-tune.sh`'da taşınabilir `vm.max_map_count >= 1048576` kontrolü.
 
 ---
 
@@ -152,9 +171,9 @@ cp -f linux/run.sh "$LARP_RUNTIME_DIR/linux/run.sh"
 ```bash
 python3 rtx3060-linux/apply-rtx3060-quality-settings.py --profile quality
 ```
-- **Netlik artırıcılar:** `upscaler_mode = quality` (`1280×720`), `upscaler_sharpening = off` *(-0,27 ms, kalibresiz HDR haleleri yok)*, `texture_detail = full`, `texture_level_bias = -0.5`.
-- **Düşük etkili GPU tasarrufları:** `rt_lod_light_shadows = off`, `shadow_particle_shadows = off`, `pom_quality = low`, `ssro_sample_count = 2`, `volumetrics_lighting_quality = low`, `water_reflection_res_x = 512`, `water_reflection_res_y = 256`.
-- **Korunanlar:** `1920x1080`, `upscaler = dlss`, `frame_generation = 2x`, `reflex = on`, `motion_blur = off`, araç yoğunluğu ve F10 kontrolü (`LARP_RESPECT_INI=1`).
+- **Netlik artırıcılar:** `upscaler_mode = quality` (`1280×720`), `upscaler_sharpening = off` *(-0,27 ms, kalibresiz HDR haleleri yok)*, `texture_detail = full`, `texture_level_bias = default` *(Series S'in yerel keskin `-1,5` mip bias'ı)*.
+- **Görsel kayıpsız GPU tasarrufları:** `pom_quality = low`, `shadow_particle_shadows = off`, `shadow_alpha_tinted_shadows = off`, `lens_flares_screen_res_div_exponent = 2`, `map_msaa = off`, `rt_lod_light_shadows = off`, `ssro_sample_count = 2`, `volumetrics_lighting_quality = low`, `water_reflection_res_x = 512`, `water_reflection_res_y = 256`.
+- **Korunanlar:** `1920x1080`, `frame_rate = 60`, `upscaler = dlss`, `frame_generation = 2x`, `reflex = boost`, `motion_blur = off`, araç yoğunluğu ve F10 kontrolü (`LARP_RESPECT_INI=1`).
 
 ---
 

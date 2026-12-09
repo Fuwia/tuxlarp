@@ -70,7 +70,7 @@ AB_RUNS_CANDIDATES = [
 ]
 
 RUNTIME_PROFILES: list[tuple[str, str, str]] = [
-    ("v130", "v1.3.0-rc.1 — Build v6 (Yeni)", "Cache: NONE 8-PR paketi, Native FP, F10 düzeltmesi"),
+    ("v130", "v1.3.0-rc.1 — Build v7 (Yeni)", "Cache: NONE #3945 + AVX2 BCPack + 5 CPU PR + 60 FPS / -1.5 netlik"),
     ("rc2", "v1.2.6-rc.2 — Build v3 (Eski Yedek)", "Tek tıkla eski kararlı sürüme dönüş"),
     ("custom", "Özel Runtime Klasörü", "Ayarlar sekmesinden belirlenen klasör"),
 ]
@@ -92,8 +92,8 @@ QUICK_TWEAK_SPECS: list[tuple[str, str, str, list[tuple[str, str]]]] = [
     (
         "reflex",
         "NVIDIA Reflex",
-        "Giriş gecikmesi ve kare zamanlaması (on önerilir)",
-        [("off", "Kapalı (off)"), ("on", "Açık (on — önerilen)"), ("boost", "Açık + Boost")],
+        "Giriş gecikmesi ve GPU boost saat koruması (boost P-state düşüşünü önler)",
+        [("boost", "Açık + Boost (önerilen)"), ("on", "Açık (on)"), ("off", "Kapalı (off)")],
     ),
     (
         "upscaler_sharpening",
@@ -104,14 +104,26 @@ QUICK_TWEAK_SPECS: list[tuple[str, str, str, list[tuple[str, str]]]] = [
     (
         "texture_level_bias",
         "Texture Level Bias (Doku Netliği)",
-        "DLSS Quality/Balanced altında negatif bias dokuları ücretsiz netleştirir",
-        [("-0.5", "-0.5 (önerilen)"), ("default", "Varsayılan (default)"), ("-1", "-1.0 (ekstra keskin)")],
+        "Series S varsayılanı (-1.5) zaten keskindir; -0.5 dokuları bulanıklaştırır",
+        [("default", "Varsayılan (-1.5 — önerilen)"), ("-2", "-2.0 (ekstra keskin)"), ("-1", "-1.0"), ("-0.5", "-0.5 (daha yumuşak)")],
     ),
     (
         "motion_blur",
         "Motion Blur (Hareket Bulanıklığı)",
         "Sürüşte keskin görüntü ve FG temizliği için 'off' önerilir",
         [("off", "Kapalı (off — önerilen)"), ("on", "Açık (on)")],
+    ),
+    (
+        "tree_tessellation_enabled",
+        "Ağaç Tessellation (tree_tessellation_enabled)",
+        "İsteğe bağlı: 1080p'de fark edilmesi zor ağaç kabuğu tessellation maliyeti",
+        [("default", "Varsayılan (default)"), ("off", "Kapalı (off — ekstra GPU payı)"), ("on", "Açık (on)")],
+    ),
+    (
+        "water_tessellation_quality",
+        "Su Tessellation (water_tessellation_quality)",
+        "İsteğe bağlı: su yüzeyi donanım tessellation düzeyi",
+        [("default", "Varsayılan (default)"), ("low", "Düşük (low — ekstra GPU payı)"), ("medium", "Orta (medium)"), ("high", "Yüksek (high)")],
     ),
 ]
 
@@ -413,14 +425,14 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         sp.set_needs_attention(False)
 
         launch_group = Adw.PreferencesGroup(
-            title="Hızlı Başlatma — RTX 3060 12 GB (Build v6)",
+            title="Hızlı Başlatma — RTX 3060 12 GB (Build v7)",
             description="Runtime sürümünü ve DLSS modunu seçip doğrudan başlatın. LARP_RESPECT_INI=1 ile F10 menüsü kilitsizdir; oyun içi canlı DLSS değişimi yapmayın (#3064).",
         )
         page.add(launch_group)
 
         self.runtime_combo = Adw.ComboRow(
             title="Runtime Sürümü",
-            subtitle="Yeni Build v6 ile eski yedek Build v3 arasında tek tıkla geçiş",
+            subtitle="Yeni Build v7 ile eski yedek Build v3 arasında tek tıkla geçiş",
         )
         rt_strings = Gtk.StringList.new([f"{label}  ({hint})" for _, label, hint in RUNTIME_PROFILES])
         self.runtime_combo.set_model(rt_strings)
@@ -454,7 +466,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
 
         self.setup_btn = Gtk.Button(label="Otomatik Kur / Onar")
         self.setup_btn.add_css_class("pill")
-        self.setup_btn.set_tooltip_text("Resmî v1.3.0-linux-rc.1 DLL'lerini, özel Build v6 larp.exe + shader'ları ve settings.ini profilini otomatik kurar")
+        self.setup_btn.set_tooltip_text("Resmî v1.3.0-linux-rc.1 DLL'lerini, özel Build v7 larp.exe + shader'ları ve settings.ini profilini otomatik kurar")
         self.setup_btn.connect("clicked", self.on_auto_setup_clicked)
         btn_box.append(self.setup_btn)
 
@@ -528,7 +540,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
 
         ini_actions_row = Adw.ActionRow(
             title="Tam RTX 3060 Profilini Uygula / Yedekten Dön",
-            subtitle="Seçili DLSS modu + kalibresiz NIS kapalı + -0.5 texture bias + düşük etkili GPU tasarrufları",
+            subtitle="60 FPS + Reflex Boost + NIS kapalı + yerel -1.5 texture bias + görsel kayıpsız GPU tasarrufları",
         )
         ini_btn_box = Gtk.Box(spacing=6)
         ini_btn_box.set_valign(Gtk.Align.CENTER)
@@ -1127,12 +1139,12 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         run_sh = rt / "linux/run.sh"
         if exe.is_file() and shadow_dxil.is_file() and run_sh.is_file():
             mb = exe.stat().st_size / (1024 * 1024)
-            prof_tag = "v1.3.0 Build v6" if self.selected_runtime_profile() == "v130" else (
+            prof_tag = "v1.3.0 Build v7" if self.selected_runtime_profile() == "v130" else (
                 "v1.2.6-rc.2 Build v3 Yedek" if self.selected_runtime_profile() == "rc2" else rt.name
             )
             self._set_row_status(self.row_binary, "ok", f"Hazır ({prof_tag}) — larp.exe ({mb:.1f} MiB) + shader-replace + linux/run.sh")
         else:
-            self._set_row_status(self.row_binary, "err", "Eksik — 'Otomatik Kur' ile v1.3.0-rc.1 runtime + Build v6 yerleştirin")
+            self._set_row_status(self.row_binary, "err", "Eksik — 'Otomatik Kur' ile v1.3.0-rc.1 runtime + Build v7 yerleştirin")
 
         # 5) settings.ini
         vals, has_bak = read_ini_values()
@@ -1211,7 +1223,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         if self.busy_setup or self.game_proc is not None:
             return
         if self.selected_runtime_profile() == "rc2":
-            self.toast("Eski Build v3 yedeği korunur; Otomatik Kur için 'v1.3.0-rc.1 — Build v6' seçin")
+            self.toast("Eski Build v3 yedeği korunur; Otomatik Kur için 'v1.3.0-rc.1 — Build v7' seçin")
             return
         self.busy_setup = True
         self.setup_btn.set_sensitive(False)
@@ -1233,7 +1245,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
 
         def worker() -> None:
             try:
-                self.append_log(f"=== Tuxlarp Otomatik Kurulum (v1.3.0-linux-rc.1 / Build v6) ===\nHedef runtime: {rt}\n\n", clear=True)
+                self.append_log(f"=== Tuxlarp Otomatik Kurulum (v1.3.0-linux-rc.1 / Build v7) ===\nHedef runtime: {rt}\n\n", clear=True)
                 rt.mkdir(parents=True, exist_ok=True)
 
                 need_full_pack = not (
@@ -1324,7 +1336,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
                                     dst = rt / "bin/shader-replace" / sub / f"{h}.compute.dxil"
                                     atomic_copy(src, dst)
                                     copied_dxil += 1
-                    self.append_log(f"3/4) Özel Build v6 larp.exe, {copied_dxil} güncellenmiş gölge/RT DXIL ve F10-uyumlu linux/run.sh atomik olarak yerleştirildi.\n")
+                    self.append_log(f"3/4) Özel Build v7 larp.exe, {copied_dxil} güncellenmiş gölge/RT DXIL ve F10-uyumlu linux/run.sh atomik olarak yerleştirildi.\n")
                 else:
                     self.append_log("3/4) Yerel derlenmiş target/.../larp.exe bulunamadı (mevcut bin/larp.exe korundu; derlemek için 'bash linux/build.sh').\n")
 

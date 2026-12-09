@@ -1,6 +1,6 @@
-# `rtx3060-linux/` — Tuxlarp v2 GUI, Yardımcı Script'ler ve Profiller (Build v6)
+# `rtx3060-linux/` — Tuxlarp v2 GUI, Yardımcı Script'ler ve Profiller (Build v7)
 
-Kurulum, BIOS ReBAR, GE-Proton11-17, derleme, `settings.ini` profili, Build v6 (`Cache: NONE` 8-PR paketi, Native First-Person `#4181`, `LARP_RESPECT_INI=1` F10 düzeltmesi, `backup-v1.2.6-rc2` yedek dalı) ve ölçülen tüm sonuçlar için ana rehbere bakın: **[`../README.md`](../README.md)**.
+Kurulum, BIOS ReBAR, GE-Proton11-17, derleme, `settings.ini` profili (60 FPS + yerel `-1,5` netlik + görsel kayıpsız GPU ayarları), Build v7 (%100 `Cache: NONE` sertleştirilmiş `#3945` + AVX2 BCPack `#1881` + 5 CPU kayıt PR'ı, `backup-v1.2.6-rc2` yedek dalı) ve ölçülen tüm sonuçlar için ana rehbere bakın: **[`../README.md`](../README.md)**.
 
 ### Hızlı Referans
 

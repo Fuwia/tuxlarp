@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""RTX 3060 12 GB GTA VI (LARP) settings.ini helper.
+"""RTX 3060 12 GB GTA VI (LARP) settings.ini helper (Build v7).
 
 Safely backs up ~/.local/share/larp/data/7952987A/settings.ini to
 settings.ini.bak-before-quality on first run and updates only verified keys
 while preserving all comments, formatting, line endings, and F10 compatibility.
 
 Profiles:
-  --profile quality   Apply Profile A (Quality-Sharp: 1280x720 -> 1920x1080)
-  --profile balanced  Apply Profile B (Balanced-Sharp: 1120x624 -> 1920x1080)
-  --profile restore   Restore original settings.ini from settings.ini.bak-before-quality
-  --set-mode <mode>   Update ONLY upscaler_mode (quality|balanced|performance) pre-launch
-                      without touching other F10 user tweaks.
+  --profile quality       Apply Profile A (Quality-Sharp: 1280x720 -> 1920x1080)
+  --profile balanced      Apply Profile B (Balanced-Sharp: 1120x624 -> 1920x1080)
+  --profile performance   Apply Performance-Sharp (960x544 -> 1920x1080)
+  --profile restore       Restore original settings.ini from settings.ini.bak-before-quality
+  --set-mode <mode>       Update ONLY upscaler_mode (quality|balanced|performance) pre-launch
+  --set KEY=VALUE         Safely update one validated quick-tweak key (with automatic backup)
 """
 
 from __future__ import annotations
@@ -26,19 +27,28 @@ BACKUP_SUFFIX = ".bak-before-quality"
 
 COMMON_SHARP_SETTINGS: dict[str, str] = {
     "resolution": "1920x1080",
+    # Explicit 60 FPS cap so LARP_RESPECT_INI=1 never falls back to Series S's 30 FPS cap.
+    "frame_rate": "60",
     "upscaler": "dlss",
     "upscaler_sharpening": "off",
     "frame_generation": "2x",
     "frame_generator": "dlss",
-    "reflex": "on",
+    # Reflex boost holds GPU clocks steady across brief CPU/menu dips (prevents P-state drops).
+    "reflex": "boost",
     "antilag2": "off",
     "texture_detail": "full",
     "motion_blur": "off",
-    "texture_level_bias": "-0.5",
+    # `default` restores GTA VI Series S's native sharp -1.5 mip bias (0 ms cost).
+    "texture_level_bias": "default",
+    # Zero-visual-loss GPU savings (all When::Now or Series S native defaults):
     "rt_lod_light_shadows": "off",
     "shadow_particle_shadows": "off",
+    "shadow_alpha_tinted_shadows": "off",
+    "lens_flares_screen_res_div_exponent": "2",
+    "map_msaa": "off",
     "pom_quality": "low",
     "ssro_sample_count": "2",
+    "volumetrics_lighting_quality": "low",
     "water_reflection_res_x": "512",
     "water_reflection_res_y": "256",
 }
@@ -47,28 +57,28 @@ PROFILES: dict[str, dict[str, str]] = {
     "quality": {
         **COMMON_SHARP_SETTINGS,
         "upscaler_mode": "quality",
-        "volumetrics_lighting_quality": "low",
     },
     "balanced": {
         **COMMON_SHARP_SETTINGS,
         "upscaler_mode": "balanced",
-        "volumetrics_lighting_quality": "medium",
     },
     "performance": {
         **COMMON_SHARP_SETTINGS,
         "upscaler_mode": "performance",
-        "volumetrics_lighting_quality": "medium",
     },
 }
 
 ALLOWED_MODES = ("quality", "balanced", "performance")
 ALLOWED_QUICK_TWEAKS: dict[str, tuple[str, ...]] = {
     "upscaler_mode": ALLOWED_MODES,
+    "frame_rate": ("30", "40", "60", "120", "240", "default"),
     "frame_generation": ("off", "2x", "3x", "4x"),
     "reflex": ("off", "on", "boost"),
     "upscaler_sharpening": ("off", "0.1", "0.2", "0.3"),
-    "texture_level_bias": ("-0.5", "default", "-1"),
+    "texture_level_bias": ("default", "-2", "-1", "-0.5"),
     "motion_blur": ("off", "on"),
+    "tree_tessellation_enabled": ("default", "off", "on"),
+    "water_tessellation_quality": ("default", "low", "medium", "high"),
 }
 KEY_LINE_RE = re.compile(r"^([A-Za-z0-9_]+)(\s*=\s*)(.*)$")
 
@@ -151,7 +161,10 @@ def main() -> int:
             return 0
         ini_path.parent.mkdir(parents=True, exist_ok=True)
         updates = quick_updates if quick_updates is not None else ({"upscaler_mode": args.set_mode} if args.set_mode else PROFILES[args.profile])
-        pic_keys = {"resolution", "upscaler", "upscaler_mode", "upscaler_sharpening", "frame_generation", "frame_generator", "reflex", "antilag2", "texture_detail", "motion_blur"}
+        pic_keys = {
+            "resolution", "frame_rate", "upscaler", "upscaler_mode", "upscaler_sharpening",
+            "frame_generation", "frame_generator", "reflex", "antilag2", "texture_detail", "motion_blur",
+        }
         lines = ["[picture]"]
         for k, v in updates.items():
             if k in pic_keys:
@@ -163,7 +176,7 @@ def main() -> int:
                 lines.append(f"{k} = {v}")
         lines.append("")
         ini_path.write_text("\n".join(lines), encoding="utf-8")
-        print(f"Created {ini_path} with {args.profile or args.set_mode}")
+        print(f"Created {ini_path} with {args.profile or args.set_mode or args.set_kv}")
         return 0
 
     backup_path = ini_path.with_name(ini_path.name + BACKUP_SUFFIX)

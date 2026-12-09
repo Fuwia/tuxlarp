@@ -495,8 +495,10 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     // SAFETY: an open list; the card buffers and read-back buffers are live
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
+    // Targeted UAV barrier per unique shadow buffer (1 barrier, stack-backed
+    // for small batches, avoiding a global NULL UAV stall or 2x SYNC_ALL).
     unsafe {
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        crate::host::record_uav_barriers(list, copies.iter().map(|c| &c.shadow.buffer));
         for c in copies {
             for &(from, to) in &c.ranges {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
