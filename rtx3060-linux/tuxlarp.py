@@ -46,7 +46,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
 
 APP_ID = "com.cukdev.Tuxlarp"
-APP_TITLE = "Tuxlarp"
+APP_TITLE = "TuxLARP"
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -559,9 +559,18 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         hero_box.set_margin_bottom(8)
         hero_box.set_halign(Gtk.Align.CENTER)
 
-        title_lbl = Gtk.Label(label=f"{APP_TITLE}  •  GTA VI")
-        title_lbl.add_css_class("title-1")
-        hero_box.append(title_lbl)
+        logo_path = SCRIPT_DIR / "assets" / "tuxlarp-logo.png"
+        if logo_path.is_file():
+            pic = Gtk.Picture.new_for_filename(str(logo_path))
+            pic.set_can_shrink(True)
+            pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+            pic.set_size_request(320, 108)
+            pic.set_halign(Gtk.Align.CENTER)
+            hero_box.append(pic)
+        else:
+            title_lbl = Gtk.Label(label=f"{APP_TITLE}  •  GTA VI")
+            title_lbl.add_css_class("title-1")
+            hero_box.append(title_lbl)
 
         prof_key = str(self.cfg.get("runtime_profile", "v130"))
         badge_key = "hero_badge_v130" if prof_key == "v130" else ("hero_badge_rc2" if prof_key == "rc2" else "hero_badge_custom")

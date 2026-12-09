@@ -1,16 +1,16 @@
-# `rtx3060-linux/` — Tuxlarp v2 GUI, Yardımcı Script'ler ve Profiller (Build v8 — GPU Fast-Path)
+<p align="center">
+  <img src="assets/tuxlarp-logo.png" alt="TuxLARP Logo" width="380" />
+</p>
 
-Kurulum, BIOS ReBAR, GE-Proton11-17, derleme, `settings.ini` profili (60 FPS + yerel `-1,5` netlik + görsel kayıpsız GPU ayarları), Build v8 (varsayılan AÇIK **NVIDIA Ampere GPU Fast-Path `HOST_FLOAT=1` + `NATIVE16=1`**, `#3883`/`#3887`/`#3832`/`#3720`, CPU/VRAM paketi, Build v7 canlı `23–28` temel / `46–56` FG 2× FPS ve `backup-v1.2.6-rc2` yedek dalı) için ana rehbere bakın: **[`../README.md`](../README.md)**.
+# TuxLARP — Linux Kontrol Merkezi & Araçlar
 
-### Hızlı Referans
+Bu klasör **TuxLARP v3** native GTK4 + Libadwaita uygulamasını ve yardımcı RTX 3060 12 GB + Ryzen 5 3600 betiklerini içerir:
 
-| Dosya | Kullanım |
-|---|---|
-| `tuxlarp` / `tuxlarp.py` | `./rtx3060-linux/tuxlarp` *(3-sekmeli GTK4 + Libadwaita başlatıcı: `Başlat`, `Ayarlar` hızlı `settings.ini` + GPU Fast-Path, `Ölçüm & Önbellek` A/B + salt-okunur önbellek inceleyici)* |
-| `install-desktop.sh` | `./rtx3060-linux/install-desktop.sh` *(uygulama menüsü kısayolu)* |
-| `linux-16gb-tune.sh` | `sudo bash rtx3060-linux/linux-16gb-tune.sh` |
-| `apply-rtx3060-quality-settings.py` | `python3 rtx3060-linux/apply-rtx3060-quality-settings.py --profile quality\|balanced\|performance\|restore` veya `--set KEY=VALUE` |
-| `launch-quality.sh` | `LARP_RUNTIME_DIR=/yol/runtime ./rtx3060-linux/launch-quality.sh /yol/game_scarlett_master.exe` |
-| `launch-balanced.sh` | `LARP_RUNTIME_DIR=/yol/runtime ./rtx3060-linux/launch-balanced.sh /yol/game_scarlett_master.exe` |
-| `profile-rtx3060-16gb.env` | Başlatıcıların otomatik yüklediği doğrulanmış `LARP_*` / `VKD3D_CONFIG` profili (`LARP_RESPECT_INI=1` dahil) |
-| `analyze-run.py` | `python3 rtx3060-linux/analyze-run.py [--json] [logA [logB]]` |
+- **`tuxlarp` / `tuxlarp.py`**: 4 sekmeli (`Başlat`, `Grafik`, `Motor`, `Ölçüm`) Libadwaita arayüzü, 6 dil desteği (`TR`/`EN`/`DE`/`ES`/`RU`/`PT`), yerel Discord Rich Presence ve A/B benchmark karşılaştırıcısı.
+- **`i18n.py`**: Anlık çoklu dil sözlüğü.
+- **`discord_rpc.py`**: Sıfır bağımlılıklı yerel Linux Unix IPC (`discord-ipc-0..9`) Discord Rich Presence istemcisi.
+- **`settings_presets.py` + `presets/*.ini`**: 104 oyun içi ayarı doğrulayan, F10 `Export / Import` (`[larp-settings] v1`) ile %100 uyumlu RTX 3060 12 GB grafik preset motoru ve varsayılan yedek (snapshot) yöneticisi.
+- **`apply-rtx3060-quality-settings.py`**: `settings.ini` profil ve hızlı ince ayar güncelleyici.
+- **`analyze-run.py`**: `play.log` ve `work/ab-runs/*.log` saf oynanış telemetri analizörü (`--json` destekli).
+- **`profile-rtx3060-16gb.env` / `launch-quality.sh` / `launch-balanced.sh` / `linux-16gb-tune.sh`**: Ortam profilleri, CLI başlatıcılar ve geçici 16 GB RAM/zram/NVMe çekirdek ayarı.
+- **`install-desktop.sh`**: Neon `TuxLARP` simgesi (`assets/tuxlarp-icon.png`) ile `~/.local/share/applications/tuxlarp.desktop` kurar.
