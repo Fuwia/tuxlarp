@@ -2206,7 +2206,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
 
         env = self.build_launch_env(rt, proton)
         if self.sw_lsfg.get_active() and SETTINGS_INI.is_file():
-            write_ini_values({"frame_generation": "off"})
+            settings_presets.update_settings_ini({"frame_generation": "off"}, ini_path=SETTINGS_INI)
         console_profile = self.selected_console_profile()
         ini_vals, _ = read_ini_values()
         cur_res = ini_vals.get("resolution", "1920x1080")
