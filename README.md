@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>GTA VI (Xbox Series S|X) için düşük ve orta segment Linux / Proton / vkd3d-proton sistemlerde maksimum akıcılık, görsel doğruluk ve yerel Libadwaita başlatıcı</strong><br/>
-  Taban: <a href="https://github.com/larpcity/larp/releases/tag/v1.3.0-linux-rc.1"><code>larpcity/larp v1.3.0-linux-rc.1</code></a> • Ana Dal: <code>rtx3060-linux</code> (Build v8 — GPU Fast-Path) • Eski Yedek: <code>backup-v1.2.6-rc2</code>
+  Taban: <a href="https://github.com/larpcity/larp/releases/tag/v1.3.0"><code>larpcity/larp v1.3.0</code></a> • Ana Dal: <code>rtx3060-linux</code> (Build v9 — v1.3.0 + GPU Fast-Path) • Eski Yedek: <code>backup-v1.2.6-rc2</code>
 </p>
 
 ---
@@ -24,7 +24,7 @@
 ### 1. TuxLARP v3 — Native GTK4 + Libadwaita Kontrol Merkezi (`rtx3060-linux/tuxlarp`)
 - **4 Sekmeli Modern Arayüz:** `Başlat`, `Grafik`, `Motor`, `Ölçüm`
 - **Anlık 6 Dil Desteği:** Üst çubuktan yeniden başlatmadan **Türkçe (`TR`), English (`EN`), Deutsch (`DE`), Español (`ES`), Русский (`RU`), Português (`PT`)**
-- **Tek Tık Kurulum & Güncelleme:** Resmî `v1.3.0-linux-rc.1` FULL arşivinden DLSS / Streamline 2.14.16 / MFG DLL'lerini SHA-256 doğrulamalı indirir, derlenmiş `larp.exe` + özel gölge/RT DXIL'leri atomik olarak yerleştirir.
+- **Tek Tık Kurulum & Güncelleme:** Resmî `v1.3.0` Linux FULL arşivinden DLSS / Streamline 2.14.16 / MFG DLL'lerini SHA-256 doğrulamalı indirir, derlenmiş `larp.exe` + özel gölge/RT DXIL'leri atomik olarak yerleştirir.
 - **Düşük-Orta Segment Linux Grafik Presetleri & F10 Import/Export:**
   - `rtx3060-sweetspot.ini` *(Dengeli — Önerilen)*, `rtx3060-max-fps.ini` *(Yüksek FPS)*, `rtx3060-visual.ini` *(12 GB+ VRAM Ultra)*, `series-s-clean-default.ini`
   - Tek tık **Varsayılanı Kaydet / Geri Yükle (Snapshot)** ve oyun içi **F10 → Export / Import (`[larp-settings] v1`)** ile %100 uyumlu `.ini` paylaşımı.
@@ -32,8 +32,12 @@
 - **Yerel Linux Discord Rich Presence:** Sıfır ek paketli Unix IPC (`discord-ipc-0..9`) — oynarken canlı oyun durumu, FPS, DLSS modu, FG 2× ve geçen süreyi gösterir.
 - **A/B Benchmark & Salt-Okunur Önbellek İnceleyici:** `work/ab-runs/*.log` ve `play.log` kayıtlarını saf oynanış fark tablosuyla karşılaştırır; `~/.cache/larp/` disk kullanımını hiçbir dosyayı silmeden gösterir.
 
-### 2. Motor & Shader Optimizasyonları (Build v8 — 19.073 Gerçek GTA VI Shader'da 0 Panic)
-- **NVIDIA Ampere GPU Fast-Path (Build v8'de varsayılan AÇIK):**
+### 2. Motor & Shader Optimizasyonları (Build v9 — Resmî `v1.3.0` Final + 19.073 Shader'da 0 Panic)
+- **Resmî `v1.3.0` Final (`Cache: NONE`):**
+  - **`#3838`:** Streamline DLSS Frame Generation araç tamponu/tekerlek titreme (flicker) fix'i (`DLSS-G` kamerayı tekrar alır)
+  - **`#3844` / `#4031` & `#3546`:** ~30 dakika sonrası descriptor table `index out of bounds` crash fix'i ve `rectangles()` `u64` vertex taşma koruması
+  - **Linux/AMD + Teşhis:** AMD Linux'ta FSR Frame Gen için otomatik Windows 11 prefix ayarı (`LARP_WIN11=0` ile kapatılabilir), Proton Experimental frame-0 teşhisi (`#4000`), eksik DLSS/FSR uyarısı (`#4191`), sistem/GPU başlıklı `play.log` & `zip-logs`, crash register dökümü (`#3345`)
+- **NVIDIA Ampere GPU Fast-Path (Build v8+'de varsayılan AÇIK):**
   - `LARP_HOST_FLOAT=1` (`#484`/`#3354`) + `LARP_SHADER_NATIVE16=1` (`#3670`) + `#3883` (`retype_float_phis`) + `#3887` (`simplify_guarded_uses`) + `#3832` (`cube _cl`) + `#3720` (inline `gfx10::Words`)
   - 19.073 gerçek GTA VI shader corpus testinde **0 panic** (`19.068 ok / 5 err / 0 panic`) ve toplam DXIL boyutunda **`-30,48 MB (-%3,50)`** küçülme!
 - **Görsel & Proton/NVIDIA Doğruluğu:**
@@ -88,7 +92,7 @@ bash linux/build.sh
 bash rtx3060-linux/install-desktop.sh
 ./rtx3060-linux/tuxlarp
 ```
-1. İlk kurulumda **`Otomatik Kur / Onar`** tuşuna basın *(resmî `v1.3.0-linux-rc.1` DLSS/Streamline/MFG DLL'lerini ve Build v8 dosyalarını otomatik kurar)*.
+1. İlk kurulumda **`Otomatik Kur / Onar`** tuşuna basın *(resmî `v1.3.0` Linux DLSS/Streamline/MFG DLL'lerini ve Build v9 dosyalarını otomatik kurar)*.
 2. **Grafik** sekmesinden `RTX 3060 Dengeli Görsel + FPS` veya `Yüksek FPS` presetini seçip uygulayın.
 3. **Başlat** sekmesinden DLSS modunuzu seçip **`Oyunu Başlat`**'a tıklayın.
 

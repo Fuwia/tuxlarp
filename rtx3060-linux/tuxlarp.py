@@ -64,9 +64,9 @@ LARP_CACHE_DIR = pathlib.Path.home() / ".cache" / "larp"
 SETTINGS_INI = LARP_DATA_DIR / "data" / "7952987A" / "settings.ini"
 PLAY_LOG = LARP_DATA_DIR / "play.log"
 
-V130_RELEASE_BASE = "https://github.com/larpcity/larp/releases/download/v1.3.0-linux-rc.1"
-V130_FULL_ZIP = "larp-v1.3.0-linux-rc.1-linux-FULL.zip"
-V130_FULL_ZIP_SHA256 = "188635e022ecaf763aa71d76ed272aac515723ae9dcdf79df28dac782daf9bdf"
+V130_RELEASE_BASE = "https://github.com/larpcity/larp/releases/download/v1.3.0"
+V130_FULL_ZIP = "larp-v1.3.0-linux-linux-FULL.zip"
+V130_FULL_ZIP_SHA256 = "42d5b11d2e86e531f76470e1449bd21944e72e65a7ecc9f38112c673b10b13fd"
 V130_SHA256_TXT = "sha256.txt"
 
 V130_RUNTIME_CANDIDATE = REPO_ROOT.parent / "v130-3060linux-runtime"
@@ -77,7 +77,7 @@ AB_RUNS_CANDIDATES = [
 ]
 
 RUNTIME_PROFILES: list[tuple[str, str, str]] = [
-    ("v130", "v1.3.0-rc.1 — Build v8 — GPU Fast-Path (Yeni)", "HOST_FLOAT + NATIVE16 açık, #3883/#3887/#3832/#3720 + CPU/VRAM paketi"),
+    ("v130", "v1.3.0 — Build v9 — GPU Fast-Path (Yeni)", "Resmî v1.3.0 (#3838 Streamline FG, #3844 crash fix, AMD FSR) + GPU Fast-Path + CPU/VRAM paketi"),
     ("rc2", "v1.2.6-rc.2 — Build v3 (Eski Yedek)", "Tek tıkla eski kararlı sürüme dönüş (Fast-Path otomatik kapalı)"),
     ("custom", "Özel Runtime Klasörü", "Ayarlar sekmesinden belirlenen klasör"),
 ]
@@ -1785,12 +1785,12 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         run_sh = rt / "linux/run.sh"
         if exe.is_file() and shadow_dxil.is_file() and run_sh.is_file():
             mb = exe.stat().st_size / (1024 * 1024)
-            prof_tag = "v1.3.0 Build v8" if self.selected_runtime_profile() == "v130" else (
+            prof_tag = "v1.3.0 Build v9" if self.selected_runtime_profile() == "v130" else (
                 "v1.2.6-rc.2 Build v3 Yedek" if self.selected_runtime_profile() == "rc2" else rt.name
             )
             self._set_row_status(self.row_binary, "ok", f"Hazır ({prof_tag}) — larp.exe ({mb:.1f} MiB) + shader-replace + linux/run.sh")
         else:
-            self._set_row_status(self.row_binary, "err", "Eksik — 'Otomatik Kur' ile v1.3.0-rc.1 runtime + Build v8 yerleştirin")
+            self._set_row_status(self.row_binary, "err", "Eksik — 'Otomatik Kur' ile v1.3.0 runtime + Build v9 yerleştirin")
 
         # 5) settings.ini
         vals, has_bak = read_ini_values()
@@ -1872,7 +1872,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         if self.busy_setup or self.game_proc is not None:
             return
         if self.selected_runtime_profile() == "rc2":
-            self.toast("Eski Build v3 yedeği korunur; Otomatik Kur için 'v1.3.0-rc.1 — Build v8' seçin")
+            self.toast("Eski Build v3 yedeği korunur; Otomatik Kur için 'v1.3.0 — Build v9' seçin")
             return
         self.busy_setup = True
         self.setup_btn.set_sensitive(False)
@@ -1894,7 +1894,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
 
         def worker() -> None:
             try:
-                self.append_log(f"=== Tuxlarp Otomatik Kurulum (v1.3.0-linux-rc.1 / Build v8) ===\nHedef runtime: {rt}\n\n", clear=True)
+                self.append_log(f"=== TuxLARP Otomatik Kurulum (v1.3.0 / Build v9) ===\nHedef runtime: {rt}\n\n", clear=True)
                 rt.mkdir(parents=True, exist_ok=True)
 
                 need_full_pack = not (
@@ -1905,7 +1905,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
                 )
 
                 if need_full_pack:
-                    self.append_log("1/4) Resmî LARP v1.3.0-linux-rc.1 FULL paketi (DLSS/Streamline/MFG/FSR) indiriliyor...\n")
+                    self.append_log("1/4) Resmî LARP v1.3.0 Linux FULL paketi (DLSS/Streamline/MFG/FSR) indiriliyor...\n")
                     with tempfile.TemporaryDirectory(prefix="tuxlarp-") as td:
                         tmp = pathlib.Path(td)
                         zip_path = tmp / V130_FULL_ZIP
@@ -1949,7 +1949,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
                                 os.replace(tmp_dest, dest)
                         for sh in (rt / "linux").glob("*.sh"):
                             sh.chmod(sh.stat().st_mode | 0o111)
-                    self.append_log("    Resmî v1.3.0-linux-rc.1 runtime & DLL'ler yerleştirildi.\n")
+                    self.append_log("    Resmî v1.3.0 Linux runtime & DLL'ler yerleştirildi.\n")
                 else:
                     self.append_log("1/4) Resmî DLL'ler (DLSS/Streamline/MFG) zaten mevcut — atlandı.\n")
 
@@ -1967,13 +1967,14 @@ class TuxlarpWindow(Adw.ApplicationWindow):
                             linked += 1
                     self.append_log(f"2/4) ~/.local/share/larp/dlss kontrol edildi ({linked} yeni DLL kopyalandı).\n")
 
-                # Step 3: Atomically overlay locally compiled Build v6 larp.exe + updated DXILs + fixed linux/run.sh
+                # Step 3: Atomically overlay locally compiled Build v9 larp.exe + updated DXILs + v1.3.0 linux/{run,common}.sh
                 built_exe = REPO_ROOT / "target/x86_64-pc-windows-msvc/release/larp.exe"
                 built_shaders = REPO_ROOT / "target/shader-replace"
-                repo_run_sh = REPO_ROOT / "linux/run.sh"
-                if repo_run_sh.is_file() and (rt / "linux").is_dir():
-                    atomic_copy(repo_run_sh, rt / "linux/run.sh")
-                    (rt / "linux/run.sh").chmod((rt / "linux/run.sh").stat().st_mode | 0o111)
+                for sh_name in ("run.sh", "common.sh"):
+                    repo_sh = REPO_ROOT / "linux" / sh_name
+                    if repo_sh.is_file() and (rt / "linux").is_dir():
+                        atomic_copy(repo_sh, rt / "linux" / sh_name)
+                        (rt / "linux" / sh_name).chmod((rt / "linux" / sh_name).stat().st_mode | 0o111)
                 if built_exe.is_file():
                     atomic_copy(built_exe, rt / "bin/larp.exe")
                     copied_dxil = 0
@@ -1985,7 +1986,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
                                     dst = rt / "bin/shader-replace" / sub / f"{h}.compute.dxil"
                                     atomic_copy(src, dst)
                                     copied_dxil += 1
-                    self.append_log(f"3/4) Özel Build v8 larp.exe, {copied_dxil} güncellenmiş gölge/RT DXIL ve F10-uyumlu linux/run.sh atomik olarak yerleştirildi.\n")
+                    self.append_log(f"3/4) Özel Build v9 (v1.3.0) larp.exe, {copied_dxil} güncellenmiş gölge/RT DXIL ve F10-uyumlu linux/{{run,common}}.sh atomik olarak yerleştirildi.\n")
                 else:
                     self.append_log("3/4) Yerel derlenmiş target/.../larp.exe bulunamadı (mevcut bin/larp.exe korundu; derlemek için 'bash linux/build.sh').\n")
 
