@@ -305,7 +305,7 @@ def detect_proton_dir() -> str:
 def load_config() -> dict[str, Any]:
     det_profile, det_runtime = detect_runtime_dir()
     defaults: dict[str, Any] = {
-        "config_version": 9,
+        "config_version": 10,
         "language": i18n.detect_system_lang(),
         "mode": "quality",
         "console_profile": "series-s",
@@ -314,7 +314,8 @@ def load_config() -> dict[str, Any]:
         "game_exe": detect_game_exe(),
         "runtime_dir": det_runtime,
         "proton_dir": detect_proton_dir(),
-        "mfg_unlocker": True,
+        "lsfg_vk": (pathlib.Path.home() / ".config/lsfg-vk/conf.toml").is_file(),
+        "mfg_unlocker": not (pathlib.Path.home() / ".config/lsfg-vk/conf.toml").is_file(),
         "ampere_shader_opt": False,
         "gpu_fast_path": False,
         "ram16_guard": True,
@@ -347,6 +348,11 @@ def load_config() -> dict[str, Any]:
                     defaults["ampere_shader_opt"] = False
                     defaults["gpu_fast_path"] = False
                     defaults["config_version"] = 9
+                if old_ver < 10 and (pathlib.Path.home() / ".config/lsfg-vk/conf.toml").is_file():
+                    defaults["lsfg_vk"] = True
+                    defaults["mfg_unlocker"] = False
+                    defaults["mode"] = "quality"
+                    defaults["config_version"] = 10
         except Exception:
             pass
     if not defaults.get("game_exe"):
@@ -880,8 +886,13 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         opt_group = Adw.PreferencesGroup(title=self.t("grp_engine_opts"))
         page.add(opt_group)
 
+        self.sw_lsfg = Adw.SwitchRow(title=self.t("sw_lsfg_title"), subtitle=self.t("sw_lsfg_sub"))
+        self.sw_lsfg.set_active(bool(self.cfg.get("lsfg_vk", False)))
+        self.sw_lsfg.connect("notify::active", self.on_switch_changed)
+        opt_group.add(self.sw_lsfg)
+
         self.sw_mfg = Adw.SwitchRow(title=self.t("sw_mfg_title"), subtitle=self.t("sw_mfg_sub"))
-        self.sw_mfg.set_active(bool(self.cfg.get("mfg_unlocker", True)))
+        self.sw_mfg.set_active(bool(self.cfg.get("mfg_unlocker", False)) and not self.sw_lsfg.get_active())
         self.sw_mfg.connect("notify::active", self.on_switch_changed)
         opt_group.add(self.sw_mfg)
 
@@ -1610,6 +1621,21 @@ class TuxlarpWindow(Adw.ApplicationWindow):
     def on_switch_changed(self, *_args: Any) -> None:
         if self._syncing_runtime_ui:
             return
+        # Prevent double Frame Gen: turning lsfg-vk ON automatically turns MFG Unlocker OFF (and vice versa)
+        sender = _args[0] if _args else None
+        if sender is self.sw_lsfg and self.sw_lsfg.get_active() and self.sw_mfg.get_active():
+            self._syncing_runtime_ui = True
+            try:
+                self.sw_mfg.set_active(False)
+            finally:
+                self._syncing_runtime_ui = False
+        elif sender is self.sw_mfg and self.sw_mfg.get_active() and self.sw_lsfg.get_active():
+            self._syncing_runtime_ui = True
+            try:
+                self.sw_lsfg.set_active(False)
+            finally:
+                self._syncing_runtime_ui = False
+        self.cfg["lsfg_vk"] = self.sw_lsfg.get_active()
         self.cfg["mfg_unlocker"] = self.sw_mfg.get_active()
         self.cfg["ampere_shader_opt"] = self.sw_shader.get_active()
         if self.selected_runtime_profile() != "rc2":
@@ -2073,11 +2099,31 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         if (rt / "bin/dlss").is_dir():
             env["LARP_LINUX_DLSS_DIR"] = str(rt / "bin/dlss")
 
-        if self.sw_mfg.get_active():
-            env["LARP_MFG_UNLOCKER"] = "1"
-            env["PROTON_NVIDIA_NVCUDA"] = "1"
-        else:
+        use_lsfg = self.sw_lsfg.get_active()
+        if use_lsfg:
             env["LARP_MFG_UNLOCKER"] = "0"
+            env.pop("DISABLE_LSFGVK", None)
+            env["LSFGVK_PROFILE"] = "GTA VI (TuxLARP)"
+            lsfg_conf = pathlib.Path.home() / ".config/lsfg-vk/conf.toml"
+            if lsfg_conf.is_file():
+                env["LSFGVK_CONFIG"] = str(lsfg_conf)
+            ro_paths = [p for p in env.get("PRESSURE_VESSEL_FILESYSTEMS_RO", "").split(":") if p]
+            for extra in (
+                pathlib.Path.home() / ".config/lsfg-vk",
+                pathlib.Path.home() / ".local/share/Steam/steamapps/common/Lossless Scaling",
+            ):
+                if extra.exists() and str(extra) not in ro_paths:
+                    ro_paths.append(str(extra))
+            if ro_paths:
+                env["PRESSURE_VESSEL_FILESYSTEMS_RO"] = ":".join(ro_paths)
+        else:
+            env["DISABLE_LSFGVK"] = "1"
+            env.pop("LSFGVK_PROFILE", None)
+            if self.sw_mfg.get_active():
+                env["LARP_MFG_UNLOCKER"] = "1"
+                env["PROTON_NVIDIA_NVCUDA"] = "1"
+            else:
+                env["LARP_MFG_UNLOCKER"] = "0"
 
         if self.sw_shader.get_active():
             env["LARP_LOOP_EXIT"] = "1"
@@ -2159,6 +2205,8 @@ class TuxlarpWindow(Adw.ApplicationWindow):
             )
 
         env = self.build_launch_env(rt, proton)
+        if self.sw_lsfg.get_active() and SETTINGS_INI.is_file():
+            write_ini_values({"frame_generation": "off"})
         console_profile = self.selected_console_profile()
         ini_vals, _ = read_ini_values()
         cur_res = ini_vals.get("resolution", "1920x1080")

@@ -126,6 +126,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "qt_water_tess_sub": "Optional: hardware water surface tessellation level",
         # Engine tab
         "grp_engine_opts": "Linux GPU & 16 GB RAM Engine Flags",
+        "sw_lsfg_title": "Lossless Scaling Frame Gen (lsfg-vk 2× / 100%)",
+        "sw_lsfg_sub": "Uses lsfg-vk profile 'GTA VI (TuxLARP)' (disables in-game DLSS FG & MFG Unlocker to prevent double FG)",
         "sw_mfg_title": "DLSS Frame Generation 2× (MFG Unlocker)",
         "sw_mfg_sub": "PROTON_NVIDIA_NVCUDA=1 + Streamline 2.14.16 + Preset K (Ampere FP16)",
         "sw_shader_title": "Ampere SM 8.6 Shader Optimizations",
@@ -292,6 +294,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "qt_water_tess_sub": "İsteğe bağlı: su yüzeyi donanım tessellation düzeyi",
         # Engine tab
         "grp_engine_opts": "Linux GPU & 16 GB RAM Motor Ayarları",
+        "sw_lsfg_title": "Lossless Scaling Frame Gen (lsfg-vk 2× / %100)",
+        "sw_lsfg_sub": "'GTA VI (TuxLARP)' lsfg-vk profilini kullanır (çift FG olmaması için oyun içi DLSS FG ve MFG Unlocker'ı kapatır)",
         "sw_mfg_title": "DLSS Frame Generation 2× (MFG Unlocker)",
         "sw_mfg_sub": "PROTON_NVIDIA_NVCUDA=1 + Streamline 2.14.16 + Preset K (Ampere FP16)",
         "sw_shader_title": "Ampere SM 8.6 Shader Optimizasyonu",
