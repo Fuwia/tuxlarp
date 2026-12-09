@@ -180,15 +180,15 @@ BUILTIN_PRESETS: list[dict[str, str]] = [
         "subtitle": "12 GB VRAM ücretsiz doku artışı (high) + ağır ayna/sis/su/ikincil gölge kısılır",
         "summary": (
             "▲ ARTIRILANLAR (12 GB VRAM avantajı, ~0 ms GPU):\n"
-            "  • Karakter, Araç, Silah ve Prop doku limiti → high\n"
-            "  • Doku akış kalitesi, Decal kalitesi → high; Dekorasyon doku kaydırma → 0\n"
-            "  • Su SSR yansımaları açık, doku netliği yerel -1.5\n\n"
-            "● KORUNANLAR:\n"
-            "  • Global Illumination (RTGI), Güneş Gölgesi, Işıklandırma, Ağaçlar → medium\n\n"
-            "▼ KISILAN AĞIR GPU YÜKLERİ (Yüksek FPS kazancı):\n"
-            "  • Ayna kalitesi (Series S high → low)\n"
-            "  • Volumetrics / Sis & Su kalitesi/simülasyonu (Series S 4 → low)\n"
-            "  • Subsurface Scattering, POM, Çim/Parçacık/Yumuşak gölge, Tessellation, Saç/Kürk → low/off"
+            "  • Araç ve Silah doku limiti (Series S med/low → high)\n"
+            "  • Doku akış kalitesi (low → high); Dekorasyon doku kaydırma (1 → 0)\n"
+            "  • Karakter dokuları oyunun doğal ultra değerinde, doku netliği -1.5\n\n"
+            "● GÜVENLE KORUNANLAR (Renk/parlama bozulmasını önler):\n"
+            "  • Volumetrics (4), Water (4), Water Lighting, Subsurface Scattering, Alpha Transmission → default\n"
+            "  • Global Illumination (RTGI), Güneş Gölgesi, Işıklandırma → default\n\n"
+            "▼ KISILAN GÜVENLİ GPU YÜKLERİ:\n"
+            "  • Ayna kalitesi (Series S high → low), Yumuşak gölge (high → medium)\n"
+            "  • POM (med → low), Deep surface (high → low), Fur (med → low), Parçacık gölgesi (on → off)"
         ),
     },
     {
