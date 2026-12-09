@@ -64,11 +64,16 @@ LARP_CACHE_DIR = pathlib.Path.home() / ".cache" / "larp"
 SETTINGS_INI = LARP_DATA_DIR / "data" / "7952987A" / "settings.ini"
 PLAY_LOG = LARP_DATA_DIR / "play.log"
 
+V131_RELEASE_BASE = "https://github.com/larpcity/larp/releases/download/v1.3.1-linux-rc.2"
+V131_FULL_ZIP = "larp-v1.3.1-linux-rc.2-linux-FULL.zip"
+V131_FULL_ZIP_SHA256 = "81c3950bb057ed3c5e341dad45c020278d789f2052bde8194bf0cad1f39df350"
+
 V130_RELEASE_BASE = "https://github.com/larpcity/larp/releases/download/v1.3.0"
 V130_FULL_ZIP = "larp-v1.3.0-linux-linux-FULL.zip"
 V130_FULL_ZIP_SHA256 = "42d5b11d2e86e531f76470e1449bd21944e72e65a7ecc9f38112c673b10b13fd"
 V130_SHA256_TXT = "sha256.txt"
 
+V131_RUNTIME_CANDIDATE = REPO_ROOT.parent / "v131-rc2-clean-runtime"
 V130_RUNTIME_CANDIDATE = REPO_ROOT.parent / "v130-3060linux-runtime"
 RC2_RUNTIME_CANDIDATE = REPO_ROOT.parent / "rc2-3060linux-runtime"
 AB_RUNS_CANDIDATES = [
@@ -77,7 +82,8 @@ AB_RUNS_CANDIDATES = [
 ]
 
 RUNTIME_PROFILES: list[tuple[str, str, str]] = [
-    ("v130", "v1.3.0 — Build v10 — GPU RT + Stutter/VRAM (Yeni)", "Resmî v1.3.0 + GPU Fast-Path + #3765 RT Skip-Procedural + CPU/VRAM/Stutter paketi (Cache: NONE)"),
+    ("v131", "v1.3.1-rc.2 — Resmî Temiz (Önerilen)", "Saf resmî v1.3.1-linux-rc.2 (#432 gölge, #2811 NVIDIA titreme, #3586 RT, #4650 FPS çökme, FOV/Vignette/Weather)"),
+    ("v130", "v1.3.0 — Build v10 — Özel GPU RT + Stutter/VRAM", "Resmî v1.3.0 + GPU Fast-Path + #3765 RT Skip-Procedural + CPU/VRAM/Stutter paketi (Cache: NONE)"),
     ("rc2", "v1.2.6-rc.2 — Build v3 (Eski Yedek)", "Tek tıkla eski kararlı sürüme dönüş (Fast-Path otomatik kapalı)"),
     ("custom", "Özel Runtime Klasörü", "Ayarlar sekmesinden belirlenen klasör"),
 ]
@@ -231,6 +237,10 @@ def detect_game_exe() -> str:
 
 
 def runtime_dir_for_profile(profile: str, fallback: str = "") -> str:
+    if profile == "v131":
+        if V131_RUNTIME_CANDIDATE.is_dir():
+            return str(V131_RUNTIME_CANDIDATE)
+        return str(DEFAULT_RUNTIME_DIR)
     if profile == "v130":
         if V130_RUNTIME_CANDIDATE.is_dir():
             return str(V130_RUNTIME_CANDIDATE)
@@ -242,8 +252,10 @@ def runtime_dir_for_profile(profile: str, fallback: str = "") -> str:
 
 def infer_runtime_profile(path_str: str) -> str:
     if not path_str:
-        return "v130"
+        return "v131"
     p = pathlib.Path(path_str)
+    if p == V131_RUNTIME_CANDIDATE or "v131" in p.name:
+        return "v131"
     if p == V130_RUNTIME_CANDIDATE or p == DEFAULT_RUNTIME_DIR or "v130" in p.name:
         return "v130"
     if p == RC2_RUNTIME_CANDIDATE or "rc2-3060linux" in p.name:
@@ -253,19 +265,22 @@ def infer_runtime_profile(path_str: str) -> str:
 
 def detect_runtime_dir() -> tuple[str, str]:
     for profile, p in (
+        ("v131", V131_RUNTIME_CANDIDATE),
         ("v130", V130_RUNTIME_CANDIDATE),
-        ("v130", REPO_ROOT / "runtime"),
-        ("v130", DEFAULT_RUNTIME_DIR),
+        ("v131", REPO_ROOT / "runtime"),
+        ("v131", DEFAULT_RUNTIME_DIR),
         ("rc2", RC2_RUNTIME_CANDIDATE),
         ("custom", REPO_ROOT),
     ):
         if (p / "bin" / "larp.exe").is_file() and (p / "linux" / "run.sh").is_file():
             return profile, str(p)
+    if V131_RUNTIME_CANDIDATE.is_dir():
+        return "v131", str(V131_RUNTIME_CANDIDATE)
     if V130_RUNTIME_CANDIDATE.is_dir():
         return "v130", str(V130_RUNTIME_CANDIDATE)
     if RC2_RUNTIME_CANDIDATE.is_dir():
         return "rc2", str(RC2_RUNTIME_CANDIDATE)
-    return "v130", str(DEFAULT_RUNTIME_DIR)
+    return "v131", str(DEFAULT_RUNTIME_DIR)
 
 
 def detect_proton_dir() -> str:
@@ -290,7 +305,7 @@ def detect_proton_dir() -> str:
 def load_config() -> dict[str, Any]:
     det_profile, det_runtime = detect_runtime_dir()
     defaults: dict[str, Any] = {
-        "config_version": 8,
+        "config_version": 9,
         "language": i18n.detect_system_lang(),
         "mode": "quality",
         "console_profile": "series-s",
@@ -300,8 +315,8 @@ def load_config() -> dict[str, Any]:
         "runtime_dir": det_runtime,
         "proton_dir": detect_proton_dir(),
         "mfg_unlocker": True,
-        "ampere_shader_opt": True,
-        "gpu_fast_path": True,
+        "ampere_shader_opt": False,
+        "gpu_fast_path": False,
         "ram16_guard": True,
         "prep_profile": True,
         "discord_rpc_enabled": True,
@@ -316,15 +331,22 @@ def load_config() -> dict[str, Any]:
                 had_profile = "runtime_profile" in saved
                 old_ver = int(saved.get("config_version", 0) or 0)
                 defaults.update(saved)
-                if not had_profile and V130_RUNTIME_CANDIDATE.is_dir():
+                if not had_profile and V131_RUNTIME_CANDIDATE.is_dir():
+                    defaults["runtime_profile"] = "v131"
+                    defaults["runtime_dir"] = str(V131_RUNTIME_CANDIDATE)
+                elif not had_profile and V130_RUNTIME_CANDIDATE.is_dir():
                     defaults["runtime_profile"] = "v130"
                     defaults["runtime_dir"] = str(V130_RUNTIME_CANDIDATE)
                 elif not had_profile:
                     defaults["runtime_profile"] = infer_runtime_profile(str(defaults.get("runtime_dir", "")))
-                # One-time Build v8 migration: enable GPU Fast-Path by default (user can still turn OFF anytime)
-                if old_ver < 8:
-                    defaults["gpu_fast_path"] = True
-                    defaults["config_version"] = 8
+                # One-time v1.3.1-rc.2 clean migration: switch to clean official v1.3.1-rc.2 & turn experimental shader flags OFF
+                if old_ver < 9:
+                    if V131_RUNTIME_CANDIDATE.is_dir():
+                        defaults["runtime_profile"] = "v131"
+                        defaults["runtime_dir"] = str(V131_RUNTIME_CANDIDATE)
+                    defaults["ampere_shader_opt"] = False
+                    defaults["gpu_fast_path"] = False
+                    defaults["config_version"] = 9
         except Exception:
             pass
     if not defaults.get("game_exe"):
@@ -583,8 +605,8 @@ class TuxlarpWindow(Adw.ApplicationWindow):
             title_lbl.add_css_class("title-1")
             hero_box.append(title_lbl)
 
-        prof_key = str(self.cfg.get("runtime_profile", "v130"))
-        badge_key = "hero_badge_v130" if prof_key == "v130" else ("hero_badge_rc2" if prof_key == "rc2" else "hero_badge_custom")
+        prof_key = str(self.cfg.get("runtime_profile", "v131"))
+        badge_key = f"hero_badge_{prof_key}" if prof_key in ("v131", "v130", "rc2") else "hero_badge_custom"
         self.hero_badge = Gtk.Label(label=self.t(badge_key))
         self.hero_badge.add_css_class("dim-label")
         self.hero_badge.add_css_class("caption")
@@ -625,7 +647,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
             title=self.t("row_runtime_title"),
             subtitle=self.t("row_runtime_sub"),
         )
-        rt_labels = [self.t("rt_v130_title"), self.t("rt_rc2_title"), self.t("rt_custom_title")]
+        rt_labels = [self.t("rt_v131_title"), self.t("rt_v130_title"), self.t("rt_rc2_title"), self.t("rt_custom_title")]
         self.runtime_combo.set_model(Gtk.StringList.new(rt_labels))
         rt_idx = next((i for i, (k, _, _) in enumerate(RUNTIME_PROFILES) if k == self.cfg.get("runtime_profile")), 0)
         self.runtime_combo.set_selected(rt_idx)
@@ -1572,11 +1594,11 @@ class TuxlarpWindow(Adw.ApplicationWindow):
             return
         prof = self.selected_runtime_profile()
         self.cfg["runtime_profile"] = prof
-        if prof in ("v130", "rc2"):
+        if prof in ("v131", "v130", "rc2"):
             self.cfg["runtime_dir"] = runtime_dir_for_profile(prof, self.cfg.get("runtime_dir", ""))
             self.row_runtime.set_subtitle(self.cfg["runtime_dir"])
         save_config(self.cfg)
-        badge_key = "hero_badge_v130" if prof == "v130" else ("hero_badge_rc2" if prof == "rc2" else "hero_badge_custom")
+        badge_key = f"hero_badge_{prof}" if prof in ("v131", "v130", "rc2") else "hero_badge_custom"
         self.hero_badge.set_label(self.t(badge_key))
         self._sync_fast_path_for_runtime()
         self.refresh_health()
@@ -1790,14 +1812,20 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         exe = rt / "bin/larp.exe"
         shadow_dxil = rt / "bin/shader-replace/191ecaed66eea3b1.compute.dxil"
         run_sh = rt / "linux/run.sh"
-        if exe.is_file() and shadow_dxil.is_file() and run_sh.is_file():
+        prof = self.selected_runtime_profile()
+        has_bin = exe.is_file() and run_sh.is_file() and (prof == "v131" or shadow_dxil.is_file())
+        if has_bin:
             mb = exe.stat().st_size / (1024 * 1024)
-            prof_tag = "v1.3.0 Build v10" if self.selected_runtime_profile() == "v130" else (
-                "v1.2.6-rc.2 Build v3 Yedek" if self.selected_runtime_profile() == "rc2" else rt.name
+            prof_tag = (
+                "v1.3.1-rc.2 Resmî Temiz" if prof == "v131" else (
+                    "v1.3.0 Build v10" if prof == "v130" else (
+                        "v1.2.6-rc.2 Build v3 Yedek" if prof == "rc2" else rt.name
+                    )
+                )
             )
             self._set_row_status(self.row_binary, "ok", f"Hazır ({prof_tag}) — larp.exe ({mb:.1f} MiB) + shader-replace + linux/run.sh")
         else:
-            self._set_row_status(self.row_binary, "err", "Eksik — 'Otomatik Kur' ile v1.3.0 runtime + Build v10 yerleştirin")
+            self._set_row_status(self.row_binary, "err", "Eksik — 'Otomatik Kur' ile runtime dosyalarını yerleştirin")
 
         # 5) settings.ini
         vals, has_bak = read_ini_values()
@@ -1881,6 +1909,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         if self.selected_runtime_profile() == "rc2":
             self.toast("Eski Build v3 yedeği korunur; Otomatik Kur için 'v1.3.0 — Build v10' seçin")
             return
+        prof_sel = self.selected_runtime_profile()
         self.busy_setup = True
         self.setup_btn.set_sensitive(False)
         self.launch_btn.set_sensitive(False)
@@ -1912,22 +1941,26 @@ class TuxlarpWindow(Adw.ApplicationWindow):
                 )
 
                 if need_full_pack:
-                    self.append_log("1/4) Resmî LARP v1.3.0 Linux FULL paketi (DLSS/Streamline/MFG/FSR) indiriliyor...\n")
+                    rel_base = V131_RELEASE_BASE if prof_sel == "v131" else V130_RELEASE_BASE
+                    rel_zip = V131_FULL_ZIP if prof_sel == "v131" else V130_FULL_ZIP
+                    rel_sha = V131_FULL_ZIP_SHA256 if prof_sel == "v131" else V130_FULL_ZIP_SHA256
+                    rel_label = "v1.3.1-linux-rc.2" if prof_sel == "v131" else "v1.3.0"
+                    self.append_log(f"1/4) Resmî LARP {rel_label} Linux FULL paketi (DLSS/FSR/runtime) indiriliyor...\n")
                     with tempfile.TemporaryDirectory(prefix="tuxlarp-") as td:
                         tmp = pathlib.Path(td)
-                        zip_path = tmp / V130_FULL_ZIP
-                        expected_sha = V130_FULL_ZIP_SHA256
+                        zip_path = tmp / rel_zip
+                        expected_sha = rel_sha
                         try:
                             sha_path = tmp / V130_SHA256_TXT
-                            urllib.request.urlretrieve(f"{V130_RELEASE_BASE}/{V130_SHA256_TXT}", sha_path)
+                            urllib.request.urlretrieve(f"{rel_base}/{V130_SHA256_TXT}", sha_path)
                             for line in sha_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-                                if V130_FULL_ZIP in line:
+                                if rel_zip in line:
                                     expected_sha = line.strip().split()[0].lower()
                                     break
                         except Exception:
                             pass
-                        self.append_log(f"    İndiriliyor: {V130_FULL_ZIP} (~127 MiB)...\n")
-                        urllib.request.urlretrieve(f"{V130_RELEASE_BASE}/{V130_FULL_ZIP}", zip_path)
+                        self.append_log(f"    İndiriliyor: {rel_zip} (~127 MiB)...\n")
+                        urllib.request.urlretrieve(f"{rel_base}/{rel_zip}", zip_path)
                         h = hashlib.sha256()
                         with zip_path.open("rb") as f:
                             for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -1974,28 +2007,31 @@ class TuxlarpWindow(Adw.ApplicationWindow):
                             linked += 1
                     self.append_log(f"2/4) ~/.local/share/larp/dlss kontrol edildi ({linked} yeni DLL kopyalandı).\n")
 
-                # Step 3: Atomically overlay locally compiled Build v10 larp.exe + updated DXILs + v1.3.0 linux/{run,common}.sh
-                built_exe = REPO_ROOT / "target/x86_64-pc-windows-msvc/release/larp.exe"
-                built_shaders = REPO_ROOT / "target/shader-replace"
-                for sh_name in ("run.sh", "common.sh"):
-                    repo_sh = REPO_ROOT / "linux" / sh_name
-                    if repo_sh.is_file() and (rt / "linux").is_dir():
-                        atomic_copy(repo_sh, rt / "linux" / sh_name)
-                        (rt / "linux" / sh_name).chmod((rt / "linux" / sh_name).stat().st_mode | 0o111)
-                if built_exe.is_file():
-                    atomic_copy(built_exe, rt / "bin/larp.exe")
-                    copied_dxil = 0
-                    if built_shaders.is_dir():
-                        for h in CUSTOM_DXIL_HASHES:
-                            for sub in ("", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"):
-                                src = built_shaders / sub / f"{h}.compute.dxil"
-                                if src.is_file():
-                                    dst = rt / "bin/shader-replace" / sub / f"{h}.compute.dxil"
-                                    atomic_copy(src, dst)
-                                    copied_dxil += 1
-                    self.append_log(f"3/4) Özel Build v10 (v1.3.0) larp.exe, {copied_dxil} güncellenmiş gölge/RT DXIL ve F10-uyumlu linux/{{run,common}}.sh atomik olarak yerleştirildi.\n")
+                # Step 3: For clean official v1.3.1-rc.2 keep stock larp.exe/shaders; for custom v130 overlay Build v10
+                if prof_sel == "v131":
+                    self.append_log("3/4) Saf resmî v1.3.1-linux-rc.2 larp.exe ve shader-replace dosyaları korundu (özel yama uygulanmadı).\n")
                 else:
-                    self.append_log("3/4) Yerel derlenmiş target/.../larp.exe bulunamadı (mevcut bin/larp.exe korundu; derlemek için 'bash linux/build.sh').\n")
+                    built_exe = REPO_ROOT / "target/x86_64-pc-windows-msvc/release/larp.exe"
+                    built_shaders = REPO_ROOT / "target/shader-replace"
+                    for sh_name in ("run.sh", "common.sh"):
+                        repo_sh = REPO_ROOT / "linux" / sh_name
+                        if repo_sh.is_file() and (rt / "linux").is_dir():
+                            atomic_copy(repo_sh, rt / "linux" / sh_name)
+                            (rt / "linux" / sh_name).chmod((rt / "linux" / sh_name).stat().st_mode | 0o111)
+                    if built_exe.is_file():
+                        atomic_copy(built_exe, rt / "bin/larp.exe")
+                        copied_dxil = 0
+                        if built_shaders.is_dir():
+                            for h in CUSTOM_DXIL_HASHES:
+                                for sub in ("", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"):
+                                    src = built_shaders / sub / f"{h}.compute.dxil"
+                                    if src.is_file():
+                                        dst = rt / "bin/shader-replace" / sub / f"{h}.compute.dxil"
+                                        atomic_copy(src, dst)
+                                        copied_dxil += 1
+                        self.append_log(f"3/4) Özel Build v10 (v1.3.0) larp.exe, {copied_dxil} güncellenmiş gölge/RT DXIL ve F10-uyumlu linux/{{run,common}}.sh atomik olarak yerleştirildi.\n")
+                    else:
+                        self.append_log("3/4) Yerel derlenmiş target/.../larp.exe bulunamadı (mevcut bin/larp.exe korundu; derlemek için 'bash linux/build.sh').\n")
 
                 # Step 3b: Initialize prefix / d3dcompiler_47 if prefix doesn't exist yet
                 prefix_reg = LARP_DATA_DIR / "prefix/pfx/system.reg"
@@ -2048,17 +2084,17 @@ class TuxlarpWindow(Adw.ApplicationWindow):
             env["LARP_JOIN_EDGES"] = "1"
             env["LARP_W32_BARRIER_OPT"] = "1"
         else:
-            env["LARP_LOOP_EXIT"] = "0"
-            env["LARP_JOIN_EDGES"] = "0"
-            env["LARP_W32_BARRIER_OPT"] = "0"
+            env.pop("LARP_LOOP_EXIT", None)
+            env.pop("LARP_JOIN_EDGES", None)
+            env.pop("LARP_W32_BARRIER_OPT", None)
 
         use_fast_path = self.sw_fast_path.get_active() and self.selected_runtime_profile() != "rc2"
         if use_fast_path:
             env["LARP_HOST_FLOAT"] = "1"
             env["LARP_SHADER_NATIVE16"] = "1"
         else:
-            env["LARP_HOST_FLOAT"] = "0"
-            env["LARP_SHADER_NATIVE16"] = "0"
+            env.pop("LARP_HOST_FLOAT", None)
+            env.pop("LARP_SHADER_NATIVE16", None)
 
         if self.sw_ram.get_active():
             env["LARP_KEEP_DRAWN_PIPELINES"] = "1"

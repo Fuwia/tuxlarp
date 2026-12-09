@@ -40,6 +40,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "tooltip_language": "Change interface language",
         "lang_switched": "Language switched to {name}",
         # Hero / Play tab
+        "hero_badge_v131": "v1.3.1-rc.2 • Official Clean (Recommended)",
         "hero_badge_v130": "Build v10 • v1.3.0 • GPU RT + Fast-Path",
         "hero_badge_rc2": "Old Backup • v1.2.6-rc.2 • Build v3",
         "hero_badge_custom": "Custom Runtime Folder",
@@ -68,7 +69,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "row_log_expander": "Operation & Analysis Output",
         "row_log_sub": "Shows setup progress, launch logs, and analyze-run.py results",
         # Runtime & DLSS labels
-        "rt_v130_title": "v1.3.0 — Build v10 — GPU RT + Stutter/VRAM (New)",
+        "rt_v131_title": "v1.3.1-rc.2 — Official Clean (Recommended)",
+        "rt_v130_title": "v1.3.0 — Build v10 — Custom GPU RT + Stutter/VRAM",
         "rt_rc2_title": "v1.2.6-rc.2 — Build v3 (Old Backup)",
         "rt_custom_title": "Custom Runtime Folder",
         "dlss_quality": "DLSS Quality — 1280×720 → 1080p (Sharpest)",
@@ -129,7 +131,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "sw_shader_title": "Ampere SM 8.6 Shader Optimizations",
         "sw_shader_sub": "LARP_LOOP_EXIT=1 + LARP_JOIN_EDGES=1 + LARP_W32_BARRIER_OPT=1",
         "sw_fast_title": "NVIDIA Ampere GPU Fast-Path (HOST_FLOAT + NATIVE16)",
-        "sw_fast_sub": "Default ON in Build v8+ (+18% measured heavy-city base FPS; auto-disabled on Old Build v3)",
+        "sw_fast_sub": "Experimental — OFF by default for artifact-free visuals (enable to A/B test)",
         "sw_ram_title": "16 GB RAM + 6-Core CPU Stutter Guard",
         "sw_ram_sub": "KEEP_DRAWN=1, EVEN_PACING=1, DStorage 4/32, Subrender 6, COPY_MEMO=1, TITLE_MEMORY=title",
         "sw_prof_title": "CPU Prep Telemetry (LARP_PREP_PROFILE=1)",
@@ -204,6 +206,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "tooltip_language": "Arayüz dilini değiştir",
         "lang_switched": "Dil değiştirildi: {name}",
         # Hero / Play tab
+        "hero_badge_v131": "v1.3.1-rc.2 • Resmî Temiz (Önerilen)",
         "hero_badge_v130": "Build v10 • v1.3.0 • GPU RT + Fast-Path",
         "hero_badge_rc2": "Eski Yedek • v1.2.6-rc.2 • Build v3",
         "hero_badge_custom": "Özel Runtime Klasörü",
@@ -232,7 +235,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "row_log_expander": "İşlem ve Analiz Çıktısı",
         "row_log_sub": "Kurulum adımları, başlatma çıktısı ve analyze-run.py sonuçları",
         # Runtime & DLSS labels
-        "rt_v130_title": "v1.3.0 — Build v10 — GPU RT + Stutter/VRAM (Yeni)",
+        "rt_v131_title": "v1.3.1-rc.2 — Resmî Temiz (Önerilen)",
+        "rt_v130_title": "v1.3.0 — Build v10 — Özel GPU RT + Stutter/VRAM",
         "rt_rc2_title": "v1.2.6-rc.2 — Build v3 (Eski Yedek)",
         "rt_custom_title": "Özel Runtime Klasörü",
         "dlss_quality": "DLSS Quality — 1280×720 → 1080p (En Net)",
@@ -293,7 +297,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "sw_shader_title": "Ampere SM 8.6 Shader Optimizasyonu",
         "sw_shader_sub": "LARP_LOOP_EXIT=1 + LARP_JOIN_EDGES=1 + LARP_W32_BARRIER_OPT=1",
         "sw_fast_title": "NVIDIA Ampere GPU Fast-Path (HOST_FLOAT + NATIVE16)",
-        "sw_fast_sub": "Build v8+'de varsayılan AÇIK (yoğun şehirde +%18,2 ölçülmüş temel FPS; Eski Build v3'te otomatik kapanır)",
+        "sw_fast_sub": "Deneysel — hatasız görüntü için varsayılan KAPALI (A/B test için elle açabilirsiniz)",
         "sw_ram_title": "16 GB RAM + 6 Çekirdek CPU Akıcılık Profili",
         "sw_ram_sub": "KEEP_DRAWN=1, EVEN_PACING=1, DStorage 4/32, Subrender 6, COPY_MEMO=1, TITLE_MEMORY=title",
         "sw_prof_title": "CPU Hazırlık Telemetrisi (LARP_PREP_PROFILE=1)",
