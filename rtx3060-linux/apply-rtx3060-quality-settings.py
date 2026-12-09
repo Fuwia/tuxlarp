@@ -80,7 +80,18 @@ ALLOWED_QUICK_TWEAKS: dict[str, tuple[str, ...]] = {
     "tree_tessellation_enabled": ("default", "off", "on"),
     "water_tessellation_quality": ("default", "low", "medium", "high"),
 }
+RESOLUTION_RE = re.compile(r"^(\d{3,4})x(\d{3,4})$")
 KEY_LINE_RE = re.compile(r"^([A-Za-z0-9_]+)(\s*=\s*)(.*)$")
+
+
+def is_valid_resolution(val: str) -> bool:
+    if val == "default":
+        return True
+    m = RESOLUTION_RE.match(val)
+    if not m:
+        return False
+    w, h = int(m.group(1)), int(m.group(2))
+    return 640 <= w <= 7680 and 360 <= h <= 4320
 
 
 def ensure_backup(ini_path: pathlib.Path) -> pathlib.Path:
@@ -145,10 +156,16 @@ def main() -> int:
             print(f"ERROR: expected KEY=VALUE, got: {args.set_kv}", file=sys.stderr)
             return 2
         k, v = (part.strip() for part in args.set_kv.split("=", 1))
-        allowed = ALLOWED_QUICK_TWEAKS.get(k)
-        if allowed is None or v not in allowed:
-            print(f"ERROR: unsupported quick-tweak {k}={v}", file=sys.stderr)
-            return 2
+        if k == "resolution":
+            v = v.lower()
+            if not is_valid_resolution(v):
+                print(f"ERROR: unsupported resolution value: {v} (expected WxH e.g. 1920x1080 or default)", file=sys.stderr)
+                return 2
+        else:
+            allowed = ALLOWED_QUICK_TWEAKS.get(k)
+            if allowed is None or v not in allowed:
+                print(f"ERROR: unsupported quick-tweak {k}={v}", file=sys.stderr)
+                return 2
         quick_updates = {k: v}
 
     ini_path: pathlib.Path = args.ini

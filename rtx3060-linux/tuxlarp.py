@@ -81,6 +81,25 @@ DLSS_MODES: list[tuple[str, str, str]] = [
     ("performance", "DLSS Performance — 960×544 → 1080p", "En yüksek temel FPS"),
 ]
 
+CONSOLE_PROFILES: list[tuple[str, str, str]] = [
+    ("series-s", "Xbox Series S (önerilen)", "RTX 3060 12 GB için ideal iç ayarlar ve VRAM kullanımı"),
+    ("series-x", "Xbox Series X (ağır)", "Daha yüksek iç ayar/VRAM yükü; düşük çözünürlükte deneysel"),
+]
+
+RESOLUTION_PRESETS: list[tuple[str, str]] = [
+    ("1920x1080", "1920×1080 (1080p — önerilen)"),
+    ("1600x900", "1600×900 (900p — ekstra FPS)"),
+    ("1366x768", "1366×768 (768p)"),
+    ("1280x720", "1280×720 (720p — yüksek FPS)"),
+    ("2560x1080", "2560×1080 (Ultrawide 21:9)"),
+    ("2560x1440", "2560×1440 (1440p)"),
+    ("3440x1440", "3440×1440 (UWQHD 21:9)"),
+    ("3840x2160", "3840×2160 (4K)"),
+    ("default", "Varsayılan (default)"),
+    ("custom", "Özel (aşağıdan WxH girin)"),
+]
+RESOLUTION_RE = re.compile(r"^(\d{3,4})x(\d{3,4})$")
+
 # In-app settings.ini quick tweaks: (key, title, subtitle, [(value, label), ...])
 QUICK_TWEAK_SPECS: list[tuple[str, str, str, list[tuple[str, str]]]] = [
     (
@@ -258,6 +277,7 @@ def load_config() -> dict[str, Any]:
     defaults: dict[str, Any] = {
         "config_version": 8,
         "mode": "quality",
+        "console_profile": "series-s",
         "runtime_profile": det_profile,
         "game_exe": detect_game_exe(),
         "runtime_dir": det_runtime,
@@ -608,6 +628,44 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         self.sw_prof.connect("notify::active", self.on_switch_changed)
         opt_group.add(self.sw_prof)
 
+        # 2b) Optional Advanced Settings (Console Profile + Resolution)
+        adv_group = Adw.PreferencesGroup(
+            title="Gelişmiş / Advanced (Opsiyonel)",
+            description="Konsol profili (Series S / Series X) ve özel çıkış çözünürlüğü ayarları — varsayılan olarak kapalı/gizli tutulur.",
+        )
+        page.add(adv_group)
+
+        self.adv_expander = Adw.ExpanderRow(
+            title="Gelişmiş Konsol & Çözünürlük Ayarları",
+            subtitle="Xbox Series S / Series X seçimi ve çıkış çözünürlüğü (settings.ini — bir sonraki açılışta geçerli)",
+        )
+        self.adv_expander.set_expanded(False)
+        adv_group.add(self.adv_expander)
+
+        self.console_combo = Adw.ComboRow(
+            title="Konsol Profili (--console)",
+            subtitle="RTX 3060 12 GB için Series S önerilir; Series X daha ağır iç ayar/VRAM kullanır",
+        )
+        self.console_combo.set_model(Gtk.StringList.new([lbl for _, lbl, _ in CONSOLE_PROFILES]))
+        saved_console = str(self.cfg.get("console_profile", "series-s"))
+        c_idx = next((i for i, (k, _, _) in enumerate(CONSOLE_PROFILES) if k == saved_console), 0)
+        self.console_combo.set_selected(c_idx)
+        self.console_combo.connect("notify::selected", self.on_console_profile_changed)
+        self.adv_expander.add_row(self.console_combo)
+
+        self.res_combo = Adw.ComboRow(
+            title="Çıkış Çözünürlüğü (resolution)",
+            subtitle="settings.ini içine yazılır (F10 kilidi açılmaz; sonraki başlatmada aktif olur)",
+        )
+        self.res_combo.set_model(Gtk.StringList.new([lbl for _, lbl in RESOLUTION_PRESETS]))
+        self.res_combo.connect("notify::selected", self.on_resolution_preset_changed)
+        self.adv_expander.add_row(self.res_combo)
+
+        self.res_custom_row = Adw.EntryRow(title="Özel Çözünürlük (örn. 1600x900)")
+        self.res_custom_row.set_show_apply_button(True)
+        self.res_custom_row.connect("apply", self.on_custom_resolution_apply)
+        self.adv_expander.add_row(self.res_custom_row)
+
         # 3) Paths & System Tools
         paths_group = Adw.PreferencesGroup(title="Dosya Yolları ve Sistem Araçları")
         page.add(paths_group)
@@ -725,6 +783,9 @@ class TuxlarpWindow(Adw.ApplicationWindow):
 
     def _set_ini_editable(self, editable: bool) -> None:
         self.quick_tweak_group.set_sensitive(editable)
+        self.res_combo.set_sensitive(editable)
+        self.res_custom_row.set_sensitive(editable)
+        self.console_combo.set_sensitive(editable)
 
     def toast(self, msg: str) -> None:
         self.toast_overlay.add_toast(Adw.Toast.new(msg))
@@ -755,13 +816,19 @@ class TuxlarpWindow(Adw.ApplicationWindow):
             return DLSS_MODES[idx][0]
         return "quality"
 
+    def selected_console_profile(self) -> str:
+        idx = self.console_combo.get_selected()
+        if 0 <= idx < len(CONSOLE_PROFILES):
+            return CONSOLE_PROFILES[idx][0]
+        return "series-s"
+
     def refresh_all(self) -> None:
         self.refresh_health()
         self.sync_quick_tweaks_from_ini()
         self.refresh_ab_log_list()
         self.refresh_cache_inspector()
 
-    # ── Settings.ini Quick Tweaks Logic ──────────────────────────────────────
+    # ── Settings.ini Quick Tweaks & Advanced Resolution/Console Logic ────────
     def sync_quick_tweaks_from_ini(self) -> None:
         vals, _ = read_ini_values()
         self._syncing_tweaks_ui = True
@@ -770,8 +837,64 @@ class TuxlarpWindow(Adw.ApplicationWindow):
                 cur = vals.get(key)
                 idx = next((i for i, (v, _) in enumerate(choices) if v == cur), 0)
                 combo.set_selected(idx)
+            cur_res = (vals.get("resolution") or "1920x1080").strip().lower()
+            res_idx = next((i for i, (v, _) in enumerate(RESOLUTION_PRESETS) if v == cur_res), None)
+            if res_idx is not None:
+                self.res_combo.set_selected(res_idx)
+            else:
+                custom_idx = next((i for i, (v, _) in enumerate(RESOLUTION_PRESETS) if v == "custom"), len(RESOLUTION_PRESETS) - 1)
+                self.res_combo.set_selected(custom_idx)
+            self.res_custom_row.set_text("" if cur_res == "default" else cur_res)
         finally:
             self._syncing_tweaks_ui = False
+
+    def _apply_resolution_value(self, res_val: str) -> None:
+        res_val = res_val.strip().lower()
+        if res_val != "default":
+            m = RESOLUTION_RE.match(res_val)
+            if not m or not (640 <= int(m.group(1)) <= 7680 and 360 <= int(m.group(2)) <= 4320):
+                self.toast("Geçersiz çözünürlük (örnek: 1920x1080, 1600x900, 1280x720)")
+                return
+        cmd = [sys.executable, "-B", str(SCRIPT_DIR / "apply-rtx3060-quality-settings.py"), "--set", f"resolution={res_val}", "--quiet"]
+        proc = subprocess.run(cmd, text=True, capture_output=True)
+        if proc.returncode == 0:
+            self.toast(f"Çözünürlük güncellendi: {res_val} (bir sonraki açılışta geçerli)")
+            self.sync_quick_tweaks_from_ini()
+            self.refresh_health()
+        else:
+            self.toast(f"Çözünürlük hatası: {proc.stderr.strip() or proc.stdout.strip()}")
+            self.sync_quick_tweaks_from_ini()
+
+    def on_console_profile_changed(self, *_args: Any) -> None:
+        if self._syncing_tweaks_ui or self.game_proc is not None or self.busy_setup:
+            return
+        prof = self.selected_console_profile()
+        self.cfg["console_profile"] = prof
+        save_config(self.cfg)
+        if prof == "series-x":
+            self.toast("Konsol: Series X seçildi (daha yüksek VRAM/GPU yükü)")
+        else:
+            self.toast("Konsol: Series S seçildi (RTX 3060 12 GB önerilen)")
+
+    def on_resolution_preset_changed(self, combo: Adw.ComboRow, _pspec: Any) -> None:
+        if self._syncing_tweaks_ui or self.game_proc is not None or self.busy_setup:
+            return
+        idx = combo.get_selected()
+        if not (0 <= idx < len(RESOLUTION_PRESETS)):
+            return
+        val = RESOLUTION_PRESETS[idx][0]
+        if val == "custom":
+            self.res_custom_row.grab_focus()
+            return
+        self._apply_resolution_value(val)
+
+    def on_custom_resolution_apply(self, entry: Adw.EntryRow) -> None:
+        if self.game_proc is not None or self.busy_setup:
+            return
+        txt = entry.get_text().strip()
+        if not txt:
+            return
+        self._apply_resolution_value(txt)
 
     def on_quick_tweak_changed(self, combo: Adw.ComboRow, _pspec: Any, key: str) -> None:
         if self._syncing_tweaks_ui or self.game_proc is not None or self.busy_setup:
@@ -1491,7 +1614,10 @@ class TuxlarpWindow(Adw.ApplicationWindow):
             )
 
         env = self.build_launch_env(rt, proton)
-        cmd = ["bash", "./run.sh", "--gpu", "nvidia", str(game_exe), "--", "--console", "series-s"]
+        console_profile = self.selected_console_profile()
+        ini_vals, _ = read_ini_values()
+        cur_res = ini_vals.get("resolution", "1920x1080")
+        cmd = ["bash", "./run.sh", "--gpu", "nvidia", str(game_exe), "--", "--console", console_profile]
         fast_path_on = env.get("LARP_HOST_FLOAT") == "1" and env.get("LARP_SHADER_NATIVE16") == "1"
         fast_path_txt = "AÇIK (HOST_FLOAT=1, NATIVE16=1)" if fast_path_on else "Kapalı"
 
@@ -1500,8 +1626,10 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         self.setup_btn.set_sensitive(False)
         self._set_ini_editable(False)
         self.append_log(
-            f"=== Başlatılıyor: DLSS {mode.upper()} ===\n"
+            f"=== Başlatılıyor: DLSS {mode.upper()} ({console_profile.upper()}, {cur_res}) ===\n"
             f"Runtime   : {rt}\n"
+            f"Konsol    : --console {console_profile}\n"
+            f"Çözünürlük: {cur_res}\n"
             f"Proton    : {proton.name}\n"
             f"Preset    : {env.get('LARP_DLSS_PRESET', 'K')}\n"
             f"Fast-Path : {fast_path_txt}\n"
