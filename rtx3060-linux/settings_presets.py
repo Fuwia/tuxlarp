@@ -176,7 +176,7 @@ BUILTIN_PRESETS: list[dict[str, str]] = [
     {
         "id": "rtx3060-sweetspot",
         "file": "rtx3060-sweetspot.ini",
-        "title": "RTX 3060 12 GB — Dengeli Görsel + FPS (Önerilen)",
+        "title": "TuxLARP — Dengeli Görsel + FPS (Önerilen)",
         "subtitle": "12 GB VRAM ücretsiz doku artışı (high) + ağır ayna/sis/su/ikincil gölge kısılır",
         "summary": (
             "▲ ARTIRILANLAR (12 GB VRAM avantajı, ~0 ms GPU):\n"
@@ -185,7 +185,7 @@ BUILTIN_PRESETS: list[dict[str, str]] = [
             "  • Su SSR yansımaları açık, doku netliği yerel -1.5\n\n"
             "● KORUNANLAR:\n"
             "  • Global Illumination (RTGI), Güneş Gölgesi, Işıklandırma, Ağaçlar → medium\n\n"
-            "▼ KISILAN AĞIR 28-SM YÜKLERİ (Yüksek FPS kazancı):\n"
+            "▼ KISILAN AĞIR GPU YÜKLERİ (Yüksek FPS kazancı):\n"
             "  • Ayna kalitesi (Series S high → low)\n"
             "  • Volumetrics / Sis & Su kalitesi/simülasyonu (Series S 4 → low)\n"
             "  • Subsurface Scattering, POM, Çim/Parçacık/Yumuşak gölge, Tessellation, Saç/Kürk → low/off"
@@ -194,14 +194,14 @@ BUILTIN_PRESETS: list[dict[str, str]] = [
     {
         "id": "rtx3060-max-fps",
         "file": "rtx3060-max-fps.ini",
-        "title": "RTX 3060 12 GB — Yüksek FPS (Akıcılık Odaklı)",
+        "title": "TuxLARP — Yüksek FPS (Akıcılık Odaklı)",
         "subtitle": "Keskin dokular (high) korunur; RTGI, RT gölge, BVH, SSRO (1) ve mesafeler hafifletilir",
         "summary": (
             "▲ KORUNAN ÜCRETSİZ NETLİK (12 GB VRAM):\n"
             "  • Karakter, Araç, Silah dokuları → high; Texture detail → full; Decal → high\n\n"
             "▼ MAKSİMUM FPS İÇİN HAFİFLETİLENLER:\n"
             "  • Global Illumination (RTGI), Güneş/Yerel gölge, Işıklandırma → low\n"
-            "  • BVH kalitesi → low; RT hareketli gölgeler → off (hem GPU hem Ryzen 5 3600 rahatlar)\n"
+            "  • BVH kalitesi → low; RT hareketli gölgeler → off (hem GPU hem 6 çekirdekli CPU rahatlar)\n"
             "  • SSRO örnek sayısı → 1 (yarı yük); Su yansıma boyutu → 256×128\n"
             "  • Çim/Obje detay mesafesi → 0.75; Ayna, Sis, Su, Parçacık, Ağaç → low"
         ),
@@ -209,7 +209,7 @@ BUILTIN_PRESETS: list[dict[str, str]] = [
     {
         "id": "rtx3060-visual",
         "file": "rtx3060-visual.ini",
-        "title": "RTX 3060 12 GB — Maksimum Görsel (12 GB VRAM Ultra)",
+        "title": "TuxLARP — Maksimum Görsel (12 GB+ VRAM Ultra)",
         "subtitle": "Ultra dokular + yüksek güneş gölgesi/ışık/ağaç; yalnızca gereksiz yükler temiz",
         "summary": (
             "▲ 12 GB VRAM ULTRA GÖRSEL:\n"

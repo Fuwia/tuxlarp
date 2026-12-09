@@ -16,12 +16,12 @@ cat > "$APP_DIR/tuxlarp.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=TuxLARP
-Comment=RTX 3060 12 GB Linux GTA VI (LARP) Optimize Başlatıcı & Kontrol Merkezi
+Comment=Düşük-Orta Segment Linux GTA VI (LARP) Optimize Başlatıcı & Kontrol Merkezi
 Exec=$SCRIPT_DIR/tuxlarp
 Icon=$ICON_NAME
 Terminal=false
 Categories=Game;Utility;
-Keywords=GTA;GTAVI;LARP;TuxLARP;DLSS;RTX3060;Proton;
+Keywords=GTA;GTAVI;LARP;TuxLARP;DLSS;NVIDIA;Proton;
 StartupWMClass=com.cukdev.Tuxlarp
 EOF
 

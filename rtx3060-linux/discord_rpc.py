@@ -169,7 +169,7 @@ class DiscordIPCClient:
         state: str,
         start_ts: int | None = None,
         large_image: str = "",
-        large_text: str = "Tuxlarp • RTX 3060 Linux",
+        large_text: str = "TuxLARP • Linux",
     ) -> tuple[bool, str]:
         if self.sock is None:
             ok, msg = self.connect()
@@ -291,7 +291,7 @@ class LiveRichPresenceSession:
                     state=state,
                     start_ts=self._start_ts,
                     large_image=self.large_image,
-                    large_text="Tuxlarp • RTX 3060 Linux" + (" • Fast-Path" if self.fast_path else ""),
+                    large_text="TuxLARP • Linux" + (" • Fast-Path" if self.fast_path else ""),
                 )
                 self.connected = ok
                 self.last_status = msg

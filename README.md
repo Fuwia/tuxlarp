@@ -2,17 +2,20 @@
   <img src="rtx3060-linux/assets/tuxlarp-logo.png" alt="TuxLARP Logo" width="520" />
 </p>
 
-<h1 align="center">TuxLARP — Linux NVIDIA RTX 3060 12 GB Optimize LARP Fork & Kontrol Merkezi</h1>
+<h1 align="center">TuxLARP — Düşük-Orta Segment Linux GTA VI (LARP) Optimize Fork & Kontrol Merkezi</h1>
 
 <p align="center">
-  <strong>GTA VI (Xbox Series S|X) için Linux / Proton / vkd3d-proton üzerinde maksimum akıcılık, görsel doğruluk ve yerel Libadwaita başlatıcı</strong><br/>
-  Taban: <a href="https://github.com/larpcity/larp/releases/tag/v1.3.0-linux-rc.1"><code>larpcity/larp v1.3.0-linux-rc.1</code></a> • Dal: <code>rtx3060-linux</code> (Build v8 — GPU Fast-Path) • Eski Yedek: <code>backup-v1.2.6-rc2</code>
+  <strong>GTA VI (Xbox Series S|X) için düşük ve orta segment Linux / Proton / vkd3d-proton sistemlerde maksimum akıcılık, görsel doğruluk ve yerel Libadwaita başlatıcı</strong><br/>
+  Taban: <a href="https://github.com/larpcity/larp/releases/tag/v1.3.0-linux-rc.1"><code>larpcity/larp v1.3.0-linux-rc.1</code></a> • Ana Dal: <code>rtx3060-linux</code> (Build v8 — GPU Fast-Path) • Eski Yedek: <code>backup-v1.2.6-rc2</code>
 </p>
 
 ---
 
 > [!IMPORTANT]
-> Bu repo oyun dosyası, binary veya telifli varlık **içermez**. Tamamen [larpcity/larp](https://github.com/larpcity/larp) açık kaynak (`GPL-3.0-or-later`) projesinin Linux + NVIDIA RTX 3060 12 GB / Ryzen 5 3600 / 16 GB RAM için optimize edilmiş çatallaması ve **TuxLARP** (GTK4 + Libadwaita) arayüzüdür. Orijinal upstream dokümantasyonu için [README.upstream.md](README.upstream.md) dosyasına bakın.
+> Bu repo oyun dosyası, binary veya telifli varlık **içermez**. Tamamen [larpcity/larp](https://github.com/larpcity/larp) açık kaynak (`GPL-3.0-or-later`) projesinin **düşük ve orta segment Linux PC'ler** (8–12 GB VRAM, 6–8 çekirdekli işlemci, 16 GB RAM + zram) için optimize edilmiş çatallaması ve **TuxLARP** (GTK4 + Libadwaita) arayüzüdür. Orijinal upstream dokümantasyonu için [README.upstream.md](README.upstream.md) dosyasına bakın.
+
+> [!NOTE]
+> **Test Edilen Referans Sistem (Tested Reference Hardware):** Tüm canlı ölçümler ve 19.073 shader doğrulamaları **NVIDIA RTX 3060 12 GB (Ampere, ReBAR açık) + AMD Ryzen 5 3600 (6C/12T) + 16 GB DDR4 + zram + CachyOS Linux (GE-Proton11-17)** üzerinde yapılmıştır. Yapılan GPU/CPU/VRAM/stutter optimizasyonları benzer tüm düşük-orta segment Linux sistemlere doğrudan fayda sağlar.
 
 ---
 
@@ -22,8 +25,8 @@
 - **4 Sekmeli Modern Arayüz:** `Başlat`, `Grafik`, `Motor`, `Ölçüm`
 - **Anlık 6 Dil Desteği:** Üst çubuktan yeniden başlatmadan **Türkçe (`TR`), English (`EN`), Deutsch (`DE`), Español (`ES`), Русский (`RU`), Português (`PT`)**
 - **Tek Tık Kurulum & Güncelleme:** Resmî `v1.3.0-linux-rc.1` FULL arşivinden DLSS / Streamline 2.14.16 / MFG DLL'lerini SHA-256 doğrulamalı indirir, derlenmiş `larp.exe` + özel gölge/RT DXIL'leri atomik olarak yerleştirir.
-- **RTX 3060 12 GB + Ryzen 5 3600 Grafik Presetleri & F10 Import/Export:**
-  - `rtx3060-sweetspot.ini` *(Önerilen)*, `rtx3060-max-fps.ini`, `rtx3060-visual.ini`, `series-s-clean-default.ini`
+- **Düşük-Orta Segment Linux Grafik Presetleri & F10 Import/Export:**
+  - `rtx3060-sweetspot.ini` *(Dengeli — Önerilen)*, `rtx3060-max-fps.ini` *(Yüksek FPS)*, `rtx3060-visual.ini` *(12 GB+ VRAM Ultra)*, `series-s-clean-default.ini`
   - Tek tık **Varsayılanı Kaydet / Geri Yükle (Snapshot)** ve oyun içi **F10 → Export / Import (`[larp-settings] v1`)** ile %100 uyumlu `.ini` paylaşımı.
 - **Gelişmiş (Opsiyonel) Seçenekler:** `Xbox Series S` / `Series X` konsol seçici, özel çıkış çözünürlüğü (`1920x1080`, `1664x936`, `1600x900`, `1280x720`, `2560x1440`, özel `WxH`), ve **Eski Build v3 (`v1.2.6-rc.2`)** tek tıkla geri dönüş seçicisi.
 - **Yerel Linux Discord Rich Presence:** Sıfır ek paketli Unix IPC (`discord-ipc-0..9`) — oynarken canlı oyun durumu, FPS, DLSS modu, FG 2× ve geçen süreyi gösterir.
@@ -48,7 +51,7 @@
 
 ---
 
-## Gerçek Ölçülmüş Sonuçlar (RTX 3060 12 GB ReBAR + Ryzen 5 3600 + 16 GB DDR4 + CachyOS)
+## Gerçek Ölçülmüş Sonuçlar (Test Edilen Sistem: RTX 3060 12 GB ReBAR + Ryzen 5 3600 + 16 GB DDR4 + CachyOS)
 
 | Koşu (Saf Oynanış `>=4000 draw`, FG hariç temel FPS) | Mod / Sahne | Temel FPS (Ortanca) | p99 Kare | `>250 ms` Donma | CPU `preparing` | `copies` | Tepe VRAM |
 |---|---|---:|---:|---:|---:|---:|---:|

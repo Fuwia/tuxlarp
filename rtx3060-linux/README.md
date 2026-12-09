@@ -4,7 +4,7 @@
 
 # TuxLARP — Linux Kontrol Merkezi & Araçlar
 
-Bu klasör **TuxLARP v3** native GTK4 + Libadwaita uygulamasını ve yardımcı RTX 3060 12 GB + Ryzen 5 3600 betiklerini içerir:
+Bu klasör **TuxLARP v3** native GTK4 + Libadwaita uygulamasını ve düşük-orta segment Linux optimizasyon betiklerini içerir *(Referans test sistemi: RTX 3060 12 GB + Ryzen 5 3600 + 16 GB RAM + CachyOS)*:
 
 - **`tuxlarp` / `tuxlarp.py`**: 4 sekmeli (`Başlat`, `Grafik`, `Motor`, `Ölçüm`) Libadwaita arayüzü, 6 dil desteği (`TR`/`EN`/`DE`/`ES`/`RU`/`PT`), yerel Discord Rich Presence ve A/B benchmark karşılaştırıcısı.
 - **`i18n.py`**: Anlık çoklu dil sözlüğü.

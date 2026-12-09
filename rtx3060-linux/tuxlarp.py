@@ -1623,7 +1623,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
             if ok:
                 ok2, msg2 = client.set_activity(
                     details="Grand Theft Auto VI (Tuxlarp Test)",
-                    state="RTX 3060 12 GB • Linux • Streamline FG 2×",
+                    state="TuxLARP • Linux • Streamline FG 2×",
                     large_image=img,
                 )
                 time.sleep(0.3)
