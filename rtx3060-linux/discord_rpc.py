@@ -26,8 +26,9 @@ OP_PING = 3
 OP_PONG = 4
 
 DEFAULT_DISCORD_CLIENT_ID = "1580092488734216374"
+DEFAULT_DISCORD_URL = "https://github.com/Fuwia/tuxlarp"
 DEFAULT_DISCORD_LARGE_IMAGE = "https://raw.githubusercontent.com/Fuwia/tuxlarp/rtx3060-linux/rtx3060-linux/assets/tuxlarp-discord-1024.png"
-DEFAULT_DISCORD_BUTTONS = [{"label": "TuxLARP on GitHub", "url": "https://github.com/Fuwia/tuxlarp"}]
+DEFAULT_DISCORD_BUTTONS = [{"label": "TuxLARP on GitHub", "url": DEFAULT_DISCORD_URL}]
 
 TELEM_RE = re.compile(r"(\d+\.\d+)\s+fps,\s+(\d+\.\d+)\s+ms/frame.*?(\d+)\s+draws/frame")
 COMPILING_RE = re.compile(r"pipelines:.*(?:making|translating|compiling)|shader_cache_misses", re.I)
@@ -174,6 +175,8 @@ class DiscordIPCClient:
         start_ts: int | None = None,
         large_image: str = "",
         large_text: str = "TuxLARP • github.com/Fuwia/tuxlarp",
+        large_url: str = DEFAULT_DISCORD_URL,
+        details_url: str = DEFAULT_DISCORD_URL,
         buttons: list[dict[str, str]] | None = None,
     ) -> tuple[bool, str]:
         if self.sock is None:
@@ -184,13 +187,18 @@ class DiscordIPCClient:
             "details": details[:128],
             "state": state[:128],
         }
+        if details_url.strip():
+            activity["details_url"] = details_url.strip()[:256]
         if start_ts is not None:
             activity["timestamps"] = {"start": int(start_ts)}
         if large_image.strip():
-            activity["assets"] = {
+            assets: dict[str, str] = {
                 "large_image": large_image.strip()[:256],
                 "large_text": large_text[:128],
             }
+            if large_url.strip():
+                assets["large_url"] = large_url.strip()[:256]
+            activity["assets"] = assets
         if buttons:
             activity["buttons"] = buttons[:2]
         payload = {
@@ -299,7 +307,9 @@ class LiveRichPresenceSession:
                     start_ts=self._start_ts,
                     large_image=self.large_image,
                     large_text="TuxLARP • github.com/Fuwia/tuxlarp" + (" • Fast-Path" if self.fast_path else ""),
-                    buttons=[{"label": "TuxLARP on GitHub", "url": "https://github.com/Fuwia/tuxlarp"}],
+                    large_url=DEFAULT_DISCORD_URL,
+                    details_url=DEFAULT_DISCORD_URL,
+                    buttons=DEFAULT_DISCORD_BUTTONS,
                 )
                 self.connected = ok
                 self.last_status = msg
