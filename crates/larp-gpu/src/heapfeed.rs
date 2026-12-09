@@ -58,7 +58,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
-use crate::staging::{Made, Piece, Staging, Want};
+use crate::staging::{Made, PieceBuffer, RawPiece, Staging, Want};
 
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,18 +183,52 @@ pub struct Region {
     pub to: usize,
 }
 
-/// A copy queued: `len` bytes from `offset` of upload buffer `buffer` (cut
-/// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
-/// buffer.
+/// A copy queued: `len` bytes from `offset` of upload source `source`
+/// (arena index without COM clone, or a standalone upload buffer), to offset
+/// `at` of the card buffer.
 pub(crate) struct Queued {
-    pub(crate) buffer: ID3D12Resource,
+    pub(crate) source: PieceBuffer,
     pub(crate) offset: u64,
-    pub(crate) arena: Option<usize>,
     pub(crate) at: u64,
     pub(crate) len: u64,
     /// Number of [`Staging`] arena cuts coalesced into this copy, so
-    /// [`Staging::taken`] decrements `waiting` once per cut.
+    /// [`Staging::taken_many`] decrements `waiting` once per cut.
     pieces: u32,
+}
+
+impl Queued {
+    #[inline]
+    pub(crate) fn arena(&self) -> Option<usize> {
+        match self.source {
+            PieceBuffer::Arena(i) => Some(i),
+            PieceBuffer::Own(_) => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn buffer<'a>(&'a self, arenas: &'a [Option<ID3D12Resource>]) -> &'a ID3D12Resource {
+        match &self.source {
+            PieceBuffer::Arena(i) => arenas[*i].as_ref().expect("queued arena buffer"),
+            PieceBuffer::Own(b) => b,
+        }
+    }
+
+    #[inline]
+    fn same_source(&self, other: &Queued) -> bool {
+        match (&self.source, &other.source) {
+            (PieceBuffer::Arena(a), PieceBuffer::Arena(b)) => a == b,
+            (PieceBuffer::Own(a), PieceBuffer::Own(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// Drained fed-heap copies for one submission, holding at most one cloned
+/// `ID3D12Resource` per referenced staging arena instead of one per copy.
+pub(crate) struct SendBatch {
+    pub(crate) queued: Vec<Queued>,
+    pub(crate) arenas: Vec<Option<ID3D12Resource>>,
+    pub(crate) buffer: ID3D12Resource,
 }
 
 /// The card buffer and what it is of.
@@ -362,18 +396,21 @@ impl Feed {
     /// Appends a queued copy, coalescing with the previous entry when both
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
-    fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
+    fn push_queued(&mut self, source: PieceBuffer, offset: u64, at: u64, len: u64) {
+        let arena = match source {
+            PieceBuffer::Arena(i) => Some(i),
+            PieceBuffer::Own(_) => None,
+        };
         if let Some(prev) = self.queued.last_mut()
-            && prev.buffer == buffer
             && let Some(merged_len) =
-                can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
+                can_coalesce_span(prev.arena(), prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
         {
             prev.len = merged_len;
             prev.pieces += 1;
             return;
         }
         let was_empty = self.queued.is_empty();
-        self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
+        self.queued.push(Queued { source, offset, at, len, pieces: 1 });
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -386,8 +423,33 @@ impl Feed {
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        let at = (from - start) as u64;
         let len = (to - from) as u64;
-        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+
+        // Fast path: extend the previous arena cut in place when strictly
+        // contiguous (zero gap, no 16-byte padding break, no extra staging cut,
+        // no COM AddRef/Release).
+        if let Some(prev) = self.queued.last_mut()
+            && let PieceBuffer::Arena(arena) = prev.source
+            && prev.at.checked_add(prev.len) == Some(at)
+            && let Some(prev_off_end) = prev.offset.checked_add(prev.len)
+            && let Some(data) = self.staging.extend_current(arena, prev_off_end, len)
+        {
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut self.model {
+                let beside = &mut model[from - start..to - start];
+                take(from, beside.as_mut_ptr(), to - from);
+                // SAFETY: `data` is mapped upload memory of `to - from` bytes.
+                unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
+                prev.len += len;
+                return Ok(());
+            }
+            take(from, data, to - from);
+            prev.len += len;
+            return Ok(());
+        }
+
+        let RawPiece { source, offset, data } = self.staging.cut_raw_from(len, made)?;
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
@@ -397,11 +459,11 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+            self.push_queued(source, offset, at, len);
             return Ok(());
         }
         take(from, data, to - from);
-        self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+        self.push_queued(source, offset, at, len);
         Ok(())
     }
 }
@@ -1708,7 +1770,7 @@ fn lie(queued: &[Queued]) {
                 None => counts[2] += 1,
                 Some(0) => {
                     counts[3] += 1;
-                    counts[4] += u64::from(q.buffer == r.buffer && q.offset == r.offset + r.len);
+                    counts[4] += u64::from(q.same_source(r) && q.offset == r.offset + r.len);
                 }
                 Some(gap) if gap <= LIE_NEAR => (counts[5], counts[6]) = (counts[5] + 1, counts[6] + gap),
                 Some(gap) if gap <= LIE_CLOSE => (counts[7], counts[8]) = (counts[7] + 1, counts[8] + gap),
@@ -1754,6 +1816,7 @@ pub(crate) fn queued() -> bool {
 
 /// Invokes `on_taken(arena)` once per original staging cut represented by
 /// `queued` (accounting for coalesced [`Queued::pieces`]).
+#[cfg(test)]
 fn take_queued_pieces<T>(
     queued: &[T],
     mut arena_and_pieces: impl FnMut(&T) -> (Option<usize>, u32),
@@ -1767,24 +1830,38 @@ fn take_queued_pieces<T>(
     }
 }
 
+/// Drains `feed.queued`, updates `Staging` usage once per coalesced entry, and
+/// clones each referenced staging arena buffer at most once per submission.
+fn drain_batch(feed: &mut Feed, number: u64) -> Option<SendBatch> {
+    QUEUED.store(false, Ordering::Release);
+    if feed.queued.is_empty() {
+        return None;
+    }
+    let queued = std::mem::take(&mut feed.queued);
+    let mut arenas: Vec<Option<ID3D12Resource>> = vec![None; feed.staging.arena_slots()];
+    for q in &queued {
+        if let PieceBuffer::Arena(i) = q.source {
+            feed.staging.taken_many(Some(i), q.pieces, number);
+            if arenas[i].is_none() {
+                arenas[i] = Some(feed.staging.arena_buffer(i).clone());
+            }
+        }
+    }
+    let buffer = feed.heap.as_ref()?.shadow.buffer.clone();
+    Some(SendBatch { queued, arenas, buffer })
+}
+
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
-pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
+pub(crate) fn take_for_send(number: u64) -> Option<SendBatch> {
+    let batch = {
         let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        if feed.queued.is_empty() {
-            return None;
-        }
-        let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
-        let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
+        drain_batch(&mut feed, number)?
     };
     if crate::cardzones::times() {
-        lie(&queued);
+        lie(&batch.queued);
     }
-    Some((queued, buffer))
+    Some(batch)
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
@@ -1792,39 +1869,28 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
-        let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        if feed.queued.is_empty() {
-            return;
-        }
-        let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
-        let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
+    let Some(batch) = take_for_send(number) else {
+        return;
     };
-    if crate::cardzones::times() {
-        lie(&queued);
-    }
-    // Borrow both destination (`&buffer`) and source (`&q.buffer`) via `CopyRef`
-    // so `copy_send_refs` performs zero per-copy COM AddRef/Release traffic.
-    let copies: Vec<CopyRef<'_>> = queued
+    let copies: Vec<CopyRef<'_>> = batch
+        .queued
         .iter()
         .map(|q| CopyRef {
             class: CopyClass::Heap,
-            to: &buffer,
-            from: &q.buffer,
+            to: &batch.buffer,
+            from: q.buffer(&batch.arenas),
             offset: q.offset,
             at: q.at,
             len: q.len,
         })
         .collect();
     host.copy_send_refs(number, &copies);
+    drop(copies);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
-    for q in queued {
-        if q.arena.is_none() {
-            crate::host::retire(q.buffer);
+    for q in batch.queued {
+        if let PieceBuffer::Own(buf) = q.source {
+            crate::host::retire(buf);
         }
     }
 }

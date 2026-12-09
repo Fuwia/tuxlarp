@@ -708,6 +708,35 @@ impl Module {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn block_calls(&self) -> Vec<Vec<String>> {
+        self.blocks
+            .iter()
+            .map(|b| {
+                b.body
+                    .iter()
+                    .filter_map(|&id| match &self.insts[id as usize].op {
+                        Op::Call(f, _) => Some(self.funcs[*f as usize].name.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Retargets any phi incoming edge in `block` from `old_pred` to `new_pred`.
+    pub(crate) fn retarget_phi_pred(&mut self, block: usize, old_pred: usize, new_pred: usize) {
+        for &id in &self.blocks[block].phis {
+            if let Op::Phi(inc) = &mut self.insts[id as usize].op {
+                for (_, blk) in inc {
+                    if *blk == old_pred {
+                        *blk = new_pred;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
         Md(self.mds.len() as u32 - 1)

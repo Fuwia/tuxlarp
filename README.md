@@ -1,180 +1,238 @@
-# LarpCity (`larp`)
+# LARP — RTX 3060 12 GB + Ryzen 5 3600 + 16 GB RAM (Linux) Optimize Sürümü
 
-[![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
-[![Latest Release](https://img.shields.io/github/v/release/larpcity/larp?label=latest%20stable)](https://github.com/larpcity/larp/releases/latest)
-[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+Bu depo, resmî [larpcity/larp](https://github.com/larpcity/larp) **`v1.3.0-linux-rc.1`** (`fcd3dfe`) sürümünün; **Linux + NVIDIA RTX 3060 12 GB (Ampere SM 8.6) + Ryzen 5 3600 (6C/12T) + 16 GB DDR4 RAM** donanımında **GTA VI (Xbox Series S profili)** için baştan sona optimize edilmiş özel fork'udur (Build v4: `v1.3.0-linux-rc.1` tabanı + Build v3 RTX 3060 Linux yamaları + `Tuxlarp`).
 
-**LarpCity** is a modified version of [VIctory](https://github.com/Marvisak/VIctory), a
-compatibility layer that runs an Xbox Series title natively on Windows from
-files the user supplies. LarpCity is its own project: it is not CNF's original `larp` ("CNF-Larp", the base it started from, see [Credits](#credits-contributors--license)) and not one of the other forks (`larp-amd`, `VIda-LARP`, `larp-amd-linux`, Darner, ...). A current LarpCity build shows `LarpCity vX.Y.Z` after the game's title in the window's title bar (LarpCity releases before v1.2.4 showed `larp NN fps` with no version; a build you compile yourself shows `LarpCity dev`) and writes a `LarpCity ... larp build vX.Y.Z` line to its log at start. The program and its files keep their names: `larp.exe`, the `Larp\` folder, `settings.ini` and every `LARP_*` variable.
+Ana hedefler:
+1. **Sürüş stutter'ını kesmek** (CPU `preparing` sıçramalarını, `>250 ms` donmaları, arşiv okuma darboğazlarını ve 16 GB RAM/zram baskısını ortadan kaldırmak).
+2. **Linux + NVIDIA görsel bozulmalarını düzeltmek** (güneş/yerel ışık kareli gölgeleri, küp yansıma kırmızı parıltıları, araç boyası 4×4 SSR kareleri, kalibresiz HDR sharpening haleleri).
+3. **DLSS Performance (`960×544`) yerine DLSS Quality (`1280×720 → 1920×1080`)** ile görüntüyü belirgin biçimde netleştirip akıcı oynanışı ve **araç yoğunluğunu hiç düşürmeden** korumak.
 
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's
-developer or publisher.
-
-> **Questions, Saves & Setup Help:** Use **[GitHub Discussions (Q&A)](https://github.com/larpcity/larp/discussions)** or join **[Fluxer](https://fluxer.gg/AIsq2bg7)** (keep **GitHub Issues** for bug reports with `zip-logs`).
->
-> **Want to Help Review or Contribute?** Read **[CONTRIBUTING.md](CONTRIBUTING.md)** and check the **[Maintainer & Triage Call (#909)](https://github.com/larpcity/larp/discussions/909)**.
->
-> **Radicle P2P Mirror (backup if GitHub is unavailable):** **`rad:z2nvNqdyYH5xcH1zYiBKDdUS7C2cn`** — browse on **[app.radicle.xyz](https://app.radicle.xyz/nodes/iris.radicle.xyz/rad:z2nvNqdyYH5xcH1zYiBKDdUS7C2cn)** or clone directly via `rad clone rad:z2nvNqdyYH5xcH1zYiBKDdUS7C2cn` / `git clone https://iris.radicle.xyz/z2nvNqdyYH5xcH1zYiBKDdUS7C2cn.git`.
+> Resmî upstream `v1.3.0-linux-rc.1` belgesi için: [`README.upstream.md`](README.upstream.md)
 
 ---
 
-## Documentation Hub
+## `v1.3.0-linux-rc.1` Taban Yenilikleri (Build v4)
 
-| Guide | What It Covers |
-|---|---|
-| **[Releases — Which One Do I Download?](docs/releases.md)** | Stable vs AMD channels, FULL vs UPDATE zips, updating without recompiling shaders, verifying SHA-256 |
-| **[Setup, Quick Start & Save Migration](docs/setup-and-quickstart.md)** | Required `Larp\` folder structure, `nv-profile`, VRAM presets (`series-s` vs `series-x`), laptop iGPU fix, save transfers, AmericasLauncher, [MFG Unlocker + Streamline](docs/setup-and-quickstart.md#6-mfg-unlocker-and-streamline-dlss-frame-generation) |
-| **[Troubleshooting, Exit Codes & Crash Offsets](docs/troubleshooting-and-crashes.md)** | Instant fixes for `-2005270523`, `-1073741819` (AMD), `-1073740791` (`WaterTarget`), `-2147483645` (`+0x3e42541`, `+0x247af2d`, etc.) |
-| **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, default PC action-game keys, custom [`controls.example.ini`](docs/controls.example.ini), native DualSense USB/BT, `mods\` loader |
-| **[Community FAQ (Q&A)](docs/faq.md)** | Why RAM/FPS is better (UMA), Ray Tracing & resolution defaults, 5–10 min 8 GB crash fix, Profile Inspector `victory.exe` mistake, building from source |
-| **[CLI & Environment Variables Reference](docs/environment-variables.md)** | Every `larp.exe` command and `LARP_*` environment switch |
+Build v3'teki tüm RTX 3060 Linux yamalarına ek olarak upstream `v1.3.0-linux-rc.1` birleştirmesi şu yenilikleri getirir *(Build v4 için canlı A/B FPS/stutter ölçümleri henüz alınmamıştır; aşağıdaki tablo Build v3 ölçüm tabanıdır)*:
+- **4× daha hızlı arşiv okuma (`#3951`):** `dstorage` iş parçacıklarının her birine ayrı dosya tanıtıcısı (file handle) vererek dosya kilidi çekişmesini kaldırır (`#3906` 16 MiB TLS scratch havuzuyla birlikte çalışır).
+- **Kapsamlı/izole shader önbelleği (`#3099`, `#3683`, `#3875`, `#3755`):** Paket sürümü ve test kodları shader çevirici anahtarından ayrıldı; böylece yeni sürümlerde gereksiz tam önbellek sıfırlaması azalır ve `LARP_HOST_FLOAT` gibi opt-in bayraklar ayrı önbellek anahtarlarında izole saklanır.
+- **İsteğe bağlı NVIDIA float hızlandırması (`LARP_HOST_FLOAT=1`, `#484` / `#3354`):** Varsayılan olarak **`0` (kapalı)** gelir; NVIDIA Ampere'de yerel `FMax`/`FMin`, `med3` clamp ve sabitli `legacy_mul` kısayollarını A/B testiyle denemenizi sağlar *(ayrı önbellek anahtarı kullandığı için ilk açılışta tek seferlik ısınma gerektirir)*.
 
 ---
 
-## <a name="original-stock-source-vs-enhanced-fork"></a>Original Stock Source (CNF) vs. LarpCity
+## Ölçülen Gerçek Sonuçlar (Aynı Bilgisayarda — Build v3 Tabanı)
 
-Both the **untouched original `larp` release (`1c2a608`)** and **LarpCity** (our enhanced build, the one this README describes) are preserved in this repository:
+**Test sistemi:** CachyOS Linux `7.3.6`, NVIDIA open kernel `620.73.04`, RTX 3060 12 GB (ReBAR 16 GiB BAR1), Ryzen 5 3600, 16 GB DDR4 + zram, NVMe, `1920×1080`, `DLSS FG 2×` (Streamline `2.14.16` + MFG Unlocker `1.7.3`), `texture_detail = full`.
 
-| Version | Branch / Release | Direct Source ZIP |
-|---|---|---|
-| **LarpCity (Recommended)** | [`main`](https://github.com/larpcity/larp/tree/main) / [**Latest Release**](https://github.com/larpcity/larp/releases/latest) | [Download LarpCity Source (.zip)](https://github.com/larpcity/larp/archive/refs/heads/main.zip) |
-| **Original Stock `larp` by CNF (`1c2a608`)** | [`stock-original`](https://github.com/larpcity/larp/tree/stock-original) branch / `v1c2a608-stock-original` git tag (archive — not on the Releases page) | [Download Stock Source (.zip)](https://github.com/larpcity/larp/archive/refs/tags/v1c2a608-stock-original.zip) |
+| Metrik *(Saf oynanış, `>=4000 draw/kare`, menü/FG geçişleri hariç)* | Resmî RC.2 Başlangıç (`GE-Proton 11-14`, ReBAR Kapalı, **DLSS Perf `544p`**) | **Bu Fork — Build v3** (`GE-Proton 11-17`, ReBAR Açık, **DLSS Quality `720p`**) | Fark |
+|---|---:|---:|---|
+| İç render çözünürlüğü | `960×544` (522K piksel) | **`1280×720` (922K piksel)** | **+%76,5 daha fazla piksel** |
+| Ölçülen saf oynanış penceresi | 11 pencere | **82 pencere (~7 dk sürüş)** | — |
+| **Temel FPS** *(FG hariç, F9)* | `16,3 fps` | **`15,9 fps`** *(~32 FG 2×; `544p`'de `20,0 fps`)* | Neredeyse aynı FPS'te **720p Quality!** |
+| **`>250 ms` donma (saf oynanış)** | `1/11 (%9,1)` | **`0/82 (%0,0)`** | **Sıfır büyük takılma** |
+| **En uzun kare (saf oynanış)** | `381,7 ms` | **`146,5 ms`** | **2,6× daha düşük tepe** |
+| **`>100 ms` pencere oranı** | `%36,4` | **`%20,7`** | Neredeyse yarı yarıya |
+| **CPU `preparing` (ortanca / tepe)** | `9,2 ms / 20,9 ms` | **`6,3 ms / 15,2 ms`** | **-%31,5 CPU hazırlık** |
+| **Shared GPU RAM** | `930 MB` | **`552 MB`** | **-378 MB** (ReBAR) |
+| **`ERROR larp_gpu::regions` / çökme** | `0` *(11-14'te Xid 109 riski)* | **`0` / 0 çökme** | Tamamen stabil |
+
+> **Dürüst not:** Yukarıdaki sayılar kontrollü sabit-rota sentetik benchmark değil, aynı sistemde alınan gerçek açık-dünya sürüş loglarının (`rtx3060-linux/analyze-run.py`) çıktısıdır. `DLSS Quality` yerine `DLSS Balanced (1120×624)` seçilirse temel FPS daha da yükselir. `v1.3.0-linux-rc.1` (Build v4) ve isteğe bağlı `LARP_HOST_FLOAT=1` kazanımları canlı A/B koşularıyla ayrıca ölçülecektir.
 
 ---
 
-## 5-Step Quick Start
+## Hızlı Başlangıç — `Tuxlarp` (GTK4 / Libadwaita Arayüzü)
 
-> **Easiest:** Download the **FULL** zip from [**Releases**](https://github.com/larpcity/larp/releases/latest) (e.g. `larp-v1.1.11-windows-nvidia-FULL.zip`, or `-linux-proton-FULL.zip`; AMD Radeon users use the latest **`-amd`** pre-release such as `v1.1.11-amd`) — it is the complete ready-to-run `Larp\` folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). This is LarpCity's complete package: no CNF base package or files from another fork are needed. Extract it, run `configure.cmd` once (point it at your own game folder), then `series-x.cmd` / `series-s.cmd`. The smaller **UPDATE** zip (`~15.7 MB`) is only for people who already have a working `Larp\` folder (it replaces `bin\larp.exe` and keeps saves, settings, and shader cache intact).
+Terminal ile uğraşmadan **DLSS Quality / Balanced / Performance** seçip başlatmak, resmî DLL'leri (**DLSS / Streamline / MFG**) + `settings.ini` profilini tek tıkla kurmak ve sistem durumunu (ReBAR, GE-Proton11-17, DLL'ler) görmek için yerleşik **`Tuxlarp`** başlatıcısını kullanabilirsiniz:
 
-1. **Extract the FULL release zip** (or, if updating, extract the UPDATE zip over your existing `Larp\` folder).
-2. **Run `configure.cmd`** and select your unpacked game folder (containing `game_scarlett_master.exe` and `.rpf` files).
-3. **NVIDIA GPUs — Set Shader Heap once.** In File Explorer, Shift-right-click the extracted folder containing `configure.cmd` and select **Copy as path**. Open **Windows PowerShell as Administrator**, type `cd -LiteralPath ` (including the space), paste the quoted folder path, and press Enter. From that folder run:
-   ```powershell
-   .\bin\larp.exe nv-profile --mb 2048
+```bash
+# Gerekli GTK4 + Libadwaita paketleri:
+# Arch / CachyOS: sudo pacman -S python-gobject gtk4 libadwaita
+# Fedora:         sudo dnf install python3-gobject gtk4 libadwaita
+
+./rtx3060-linux/tuxlarp
+```
+
+Uygulama menüsüne (KDE / GNOME) kısayol eklemek için:
+```bash
+./rtx3060-linux/install-desktop.sh
+```
+
+**`Tuxlarp` neler yapar?**
+- **Tek tıkla mod seçimi:** `DLSS Quality (1280×720)`, `DLSS Balanced (1120×624)` veya `DLSS Performance (960×544)` — başlatmadan önce yalnızca `upscaler_mode` güncellenir, F10 menüsü kilitlenmez.
+- **Tek tıkla Otomatik Kur / Onar:** Eksikse resmî Linux FULL paketini doğrulamalı indirip **DLSS (`nvngx_dlss.dll`), Streamline (`sl.interposer.dll`) ve MFG Unlocker (`winmm.dll`)** DLL'lerini yerleştirir, yerel derlenmiş `larp.exe` + güncellenmiş gölge/RT DXIL'lerini üzerine koyar ve `settings.ini` profilini yedek alarak uygular.
+- **Canlı sistem kontrolü & oturum analizi:** ReBAR (BAR1), `GE-Proton11-17`, DLL ve `settings.ini` durumunu gösterir; tek tıkla 16 GB RAM/zram/NVMe çekirdek ayarını (`pkexec`) uygular ve oyun kapanınca `analyze-run.py` özetini pencere içinde basar.
+
+---
+
+## Sıfırdan Kurulum — Adım Adım Yapılması Gerekenler
+
+Aşağıdaki 6 adımı sırayla uygulayın. Hiçbir adım kayıt dosyalarınıza veya oyun dosyalarınıza zarar vermez.
+
+### Adım 1 — BIOS'ta Resizable BAR (ReBAR) Açın *(Zorunlu)*
+
+ReBAR kapalıyken RTX 3060'ın CPU'nun görebildiği VRAM penceresi (BAR1) yalnızca `256 MiB` ile sınırlıdır; bu da `GPU_UPLOAD` yolunu kapatıp PCIe kopya darboğazına yol açar.
+
+1. Bilgisayarı yeniden başlatıp **BIOS**'a girin.
+2. **Above 4G Decoding** → `Enabled`
+3. **Re-Size BAR Support** → `Auto` / `Enabled`
+4. **CSM (Compatibility Support Module)** → `Disabled` *(ReBAR için genelde gerekir)*
+5. Kaydedip Linux'a dönün ve doğrulayın:
+   ```bash
+   nvidia-smi -q | grep -A3 "BAR1 Memory Usage"
    ```
-   Use `--mb 1024` for 8–10 GB VRAM cards. Run `.\bin\larp.exe nv-profile` from the same folder to check the setting.
-4. **Laptops / CPUs with Integrated Graphics:** Go to **Windows Settings > System > Display > Graphics**, add `Larp\bin\larp.exe`, and set it to **High Performance** (your dedicated GPU).
-5. **Launch via `series-s.cmd`** (recommended for 8–12 GB VRAM) or **`series-x.cmd`** (16 GB+ VRAM). **Wait for the shader compilation counter at the top of the window to reach 100%** — keyboard, mouse, and controller input are intentionally held until compilation finishes!
+   `Total : 16384 MiB` görüyorsanız ReBAR hazırdır.
 
 ---
 
-## Fast Self-Diagnosis (Most Common Issues)
+### Adım 2 — `GE-Proton11-17` (veya üstü) Kurun
 
-*(Full details and register/offset tables in **[docs/troubleshooting-and-crashes.md](docs/troubleshooting-and-crashes.md)**.)*
+`GE-Proton11-14`'teki eski `vkd3d-proton` sürümü NVIDIA'da `dxil-spirv` kaynaklı **`Xid 109 CTX SWITCH TIMEOUT`** çökmelerine yol açar. **`GE-Proton11-17-x86_64`** bu hatayı çözer ve `PROTON_NVIDIA_NVCUDA=1` desteğini korur.
 
-| Symptom / Error | Cause & Fix |
+- **ProtonUp-Qt** üzerinden veya GitHub Releases'tan `GE-Proton11-17` indirip şu dizine açın:
+  ```text
+  ~/.local/share/Steam/compatibilitytools.d/GE-Proton11-17-x86_64
+  ```
+- Sürücü: NVIDIA open kernel **620.x** (test edilen: `620.73.04`) ve `/dev/ntsync` destekli güncel Linux çekirdeği (CachyOS / Arch önerilir).
+
+---
+
+### Adım 3 — 16 GB RAM & NVMe İçin Linux Çekirdek Ayarı *(Her Yeniden Başlatmada İsteğe Bağlı)*
+
+16 GB DDR4 + zram sistemlerde `THP=always` bellek parçalanmasına ve NVIDIA sürücüsünde `NV_ERR_NO_MEMORY` hatalarına yol açabilir. Kalıcı değişiklik yapmayan geçici script'i çalıştırın:
+
+```bash
+sudo bash rtx3060-linux/linux-16gb-tune.sh
+```
+*(Ne yapar: `vm.swappiness=60`, `vm.vfs_cache_pressure=125`, `vm.page-cluster=0`, `THP=madvise`, NVMe scheduler=`none`. Yeniden başlatınca varsayılana döner.)*
+
+---
+
+### Adım 4 — Özel `larp.exe` ve Güncellenmiş Shader'ları Derleyin
+
+#### Gerekli araçları kurun
+
+**Arch / CachyOS:**
+```bash
+sudo pacman -S clang lld llvm cargo-xwin directx-shader-compiler rustup
+```
+**Fedora:**
+```bash
+sudo dnf install clang lld llvm cargo-xwin directx-shader-compiler rustup
+```
+
+#### Derleyin ve yerleştirin
+
+```bash
+git clone https://git.cukdev.com/emir/larp-3060linux.git
+cd larp-3060linux
+bash linux/build.sh --install-toolchain
+```
+
+Derleme bittiğinde:
+- `target/x86_64-pc-windows-msvc/release/larp.exe`
+- `target/shader-replace/` (derlenmiş DXIL replacement shader'ları)
+
+oluşacaktır. Resmî **LARP `v1.3.0-linux-rc.1` (veya `v1.2.6-linux-rc.2`) Linux paketini** ayrı bir çalışma klasörüne açıp (`bin/dlss`, `bin/streamline`, `bin/mfg` dahil), derlediğiniz `larp.exe` ve `target/shader-replace/` içeriğini o klasördeki `bin/` içine kopyalayın:
+
+```bash
+# Örnek: LARP_RUNTIME_DIR=/yol/larp-v130-runtime
+cp -f target/x86_64-pc-windows-msvc/release/larp.exe "$LARP_RUNTIME_DIR/bin/larp.exe"
+cp -a target/shader-replace/. "$LARP_RUNTIME_DIR/bin/shader-replace/"
+```
+
+> **İpucu:** DLSS 4.5 (`nvngx_dlss.dll 310.9+`), Streamline (`sl.interposer.dll 2.14.16`) ve RTX 3060'ta DLSS FG 2× için MFG Unlocker (`1.7.3`) resmî Linux paketindeki `bin/dlss`, `bin/streamline` ve `bin/mfg` klasörlerinden gelir.
+
+---
+
+### Adım 5 — `settings.ini` Görsel + Performans Profilini Uygulayın
+
+Bu adım mevcut `~/.local/share/larp/data/7952987A/settings.ini` dosyanızı otomatik olarak **`settings.ini.bak-before-quality`** adıyla yedekler ve F10 menüsünü kilitlemeden **DLSS Quality (`1280×720`)** profilini yazar:
+
+```bash
+python3 rtx3060-linux/apply-rtx3060-quality-settings.py --profile quality
+```
+
+**Ne değiştirir?**
+- **Netlik artırıcılar:** `upscaler_mode = quality` (`1280×720`), `upscaler_sharpening = off` *(kalibresiz linear-HDR NIS halelerini kaldırır ve `-0,27 ms` kazandırır)*, `texture_detail = full`, `texture_level_bias = -0.5`.
+- **Görsel kayıpsız / çok düşük etkili GPU tasarrufları:** `rt_lod_light_shadows = off`, `shadow_particle_shadows = off`, `pom_quality = low`, `ssro_sample_count = 2`, `volumetrics_lighting_quality = low`, `water_reflection_res_x = 512`, `water_reflection_res_y = 256`.
+- **Korunanlar:** `1920x1080`, `upscaler = dlss`, `frame_generation = 2x`, `reflex = on`, `motion_blur = off`, araç yoğunluğu ve F10 kontrolü.
+
+> **Alternatifler:**
+> - Daha yüksek FPS için Balanced (`1120×624`): `--profile balanced`
+> - Eski ayarlarınıza tek komutla dönmek için: `--profile restore`
+
+---
+
+### Adım 6 — Oyunu Başlatın
+
+```bash
+# DLSS Quality (1280x720 -> 1920x1080) — önerilen
+LARP_RUNTIME_DIR="/yol/larp-v130-runtime" \
+  ./rtx3060-linux/launch-quality.sh "/yol/Grand Theft Auto VI/game/game_scarlett_master.exe"
+```
+
+İsteğe bağlı A/B testi olarak **`LARP_HOST_FLOAT=1`** (NVIDIA yerel float hızlandırması, ayrı önbellek ısınmalı) denemek için:
+```bash
+LARP_HOST_FLOAT=1 LARP_RUNTIME_DIR="/yol/larp-v130-runtime" \
+  ./rtx3060-linux/launch-quality.sh "/yol/Grand Theft Auto VI/game/game_scarlett_master.exe"
+```
+
+Yoğun trafikte ekstra FPS payı isterseniz **Balanced (`1120×624`)** başlatıcısı:
+```bash
+LARP_RUNTIME_DIR="/yol/larp-v130-runtime" \
+  ./rtx3060-linux/launch-balanced.sh "/yol/Grand Theft Auto VI/game/game_scarlett_master.exe"
+```
+
+---
+
+## Önemli Kullanım Notları
+
+1. **İlk Açılışta Tek Seferlik Önbellek Isınması:**
+   - Bu derleme yeni shader çevirisi (`#2180`, `#772`, `LARP_LOOP_EXIT=1`, `LARP_JOIN_EDGES=1` ve `v1.3.0` kapsamlı önbellek anahtarı) içerdiği için **yalnızca ilk açılışta ~25–35 dakika** pipeline derlemesi yapılır (ilk ~2.000 ağır RT/compute shader yavaş görünür, kalan ~89.000 grafik pipeline hızla akar).
+   - **İkinci açılıştan itibaren ~30 saniyede** doğrudan oyuna girersiniz.
+   - `LARP_HOST_FLOAT=1` etkinleştirilirse `=0` önbelleğini bozmadan ayrı bir önbellek anahtarıyla tek seferlik ısınma yapar; `=0`'a dönmek anlıktır.
+   - Diskinizde en az **15–20 GB boş yer** bulundurun (her aktif `GE-Proton11-17` önbellek kümesi `~7,5 GB` yer kaplar; eski Proton sürümlerinin `~/.cache/larp/pipelines/blobs-*` klasörlerini silebilirsiniz).
+2. **Oyun İçinde F10'dan Canlı DLSS Modu Değiştirmeyin (`#3064`):**
+   - Oynarken canlı olarak `upscaler_mode` değiştirmek renderer sıfırlaması sırasında `larp_gpu::regions` hatalarına ve 2 saniyelik donmalara yol açabilir. Modu her zaman oyunu açmadan önce başlatıcı veya `apply-rtx3060-quality-settings.py` ile seçin.
+3. **Kendi Oturumunuzu Ölçün:**
+   - Oyundan çıktığınızda başlatıcı otomatik analiz basar; elle çalıştırmak için:
+     ```bash
+     python3 rtx3060-linux/analyze-run.py ~/.local/share/larp/play.log
+     ```
+   - Menü karelerini ayırır, saf oynanış temel FPS'ini (FG hariç), `p99`, `>100 ms` / `>250 ms` pencerelerini ve `LARP_PREP_PROFILE` CPU kırılımını gösterir.
+
+---
+
+## Bu Fork'taki Tüm Teknik Değişiklikler
+
+### 1. Görsel Doğruluk & NVIDIA Linux Düzeltmeleri
+- **Güneş & yerel ışık kareli gölge çözümü (`#3121` + `#2941` + `#3096` + `#3958`):** NVIDIA 32-lane tiled-shadow çevirisi (`CS_ShadowRenderTiled*`, `CS_RTConstantCostShadowsTileClassificationNormalCones`), `191ecaed66eea3b1` (`RWBuffer<uint>` + atomik `InterlockedOr`), `R8_UINT` 6+2 yerel ışık atlası bit yerleşimi ve `WaveActiveBallot` denoise kaydı düzeltmesi.
+- **Küp yansıma & OOB view kelepçesi (`#2180`):** Linux/Proton'da küp yansımaları LOD 0'a sabitlenir, taşan mip/slice view'lar kelepçelenir (araç boyası kırmızı parıltı/kareler ve Xid 13 MMU fault koruması).
+- **SSR 4×4 kare, SSR ters-bölüm & ScreenProbes/Quad düzeltmeleri (`#4059`, `#3251`, `#521` güvenli alt küme, `#2096`, `#2101`):** Araç boyası/cam 4×4 SSR kareleri, erken çıkış bariyerleri ve `QuadReadLaneAt` NaN parıltıları giderildi.
+
+### 2. CPU Stutter, Bellek & Kuyruk Optimizasyonları
+- **`v1.3.0` `#3951` 4× paralel arşiv okuma:** Her `dstorage` iş parçacığı kendi dosya tanıtıcısını kullanır (`#3906` 16 MiB TLS scratch havuzuyla birleştirildi).
+- **`staging.rs` + `heapfeed.rs` + `host.rs` (`0ba5c2a`, `5bc5b1b`):** Kare başına ~27.600 COM `AddRef`/`Release` kaldırıldı (`PieceBuffer` / `SendBatch`), bitişik 16B hizasız birleştirme (`extend_current`), discrete GPU'da gereksiz inline-copy taraması atlandı, `LARP_PREP_PROFILE=1` alt-aşama telemetrisi eklendi.
+- **Off-thread doku & mip hattı (`#3092` + 3 iş parçacıklı `larp-textures` detile havuzu):** Sürüşte `tex_send` sıçramalarının ana kaynağı olan senkron doku yaratımı ve CPU detile işi submit thread'inden çıkarıldı (`tex_send` tepesi `18,6 ms → 3,8–7,9 ms`).
+- **ReBAR `GPU_UPLOAD` staging (`#4042`):** Staging arenaları doğrudan BAR1 VRAM'de tutulur (~300+ MB sistem RAM ve PCIe trafiği tasarrufu).
+- **Kuyruk örtüştürme & frame pacing (`#2253`, `#3986`, `#3987`, `#3906` seçici):** Copy kuyruğu `texture_send` öncesinde başlatılır, kilitsiz `Host::sweep()`, 1/4-sayfa artımlı descriptor süpürme, lock-free `LOOSE_LEN`, 16 MiB parçalı shadow bırakma, `dstorage`/`bcpack` 16 MiB TLS scratch yeniden kullanımı, 3-slot overlay ring ve yüksek çözünürlüklü `frame::wait` zamanlayıcısı.
+
+### 3. Ampere SM 8.6 GPU, Shader & RT/BVH Optimizasyonları
+- **Wave32 bariyer & bitcode optimizasyonları (`#772`, `#3908`, `#3482`, `bf3abce`):** `LARP_W32_BARRIER_OPT=1` (`split_lds` bariyerlerinde ~%39,5 azalma), tek-lane `wave_base` + blok-0 prolog düzeltmesi (19.073 gerçek GTA VI shader'ında **0 panic** doğrulandı), i64→i32 bölme, `LARP_LOOP_EXIT=1` + `LARP_JOIN_EDGES=1` ile register/occupancy iyileştirmesi.
+- **Kapsamlı shader önbelleği & isteğe bağlı NVIDIA float hızlandırması (`#3099`, `#3755`, `#484` / `#3354`):** `LARP_HOST_FLOAT=1` (varsayılan kapalı, opt-in A/B) NVIDIA Ampere için yerel `FMax`/`FMin`, `med3` clamp ve sabitli `legacy_mul` hızlı yollarını izole önbellek anahtarıyla sunar.
+- **RT & BVH (`#3813`, `#995`, `#1444`, `#3497`, `#4021`, `#3513`):** 25 RT shader'da `RAY_FLAG_FORCE_OPAQUE` (`DEVICE_HUNG` önleme + daha hızlı RT taraması), release'te `rt_count()` atomik kaldırma, ReBAR VRAM-slab BLAS tablosu, zero-copy CoW BLAS paylaşımı ve NVIDIA+Wine'da `ALLOW_UPDATE` BLAS compaction Xid 13/109 düzeltmesi.
+
+---
+
+## Depo Yapısı (`rtx3060-linux/`)
+
+| Dosya | Açıklama |
 |---|---|
-| **`exit -2005270523`** (`0x887A0005` after loading screen) | **GPU Device Removed.** On NVIDIA, run `& "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048` (or `1024`) from **Admin PowerShell**. On 8–12 GB cards, use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
-| **`exit -1073741819`** (`0xC0000005` on **AMD RX 9060 XT / 9070 / 9070 XT**) | If the fault is in **`amdxc64.dll`** during shader compilation, update to the newest **Windows AMD** package from the **AMD Radeon [Test]** pre-release and clear `Larp\cache` before relaunching. See [release channels](docs/releases.md#channels). |
-| **`exit -1073740791`** (`WaterTarget: no host copy`) | **Wrong GPU or out of VRAM.** Force `Larp\bin\larp.exe` to **High Performance** in Windows Graphics Settings (fixes laptops/iGPUs), launch `series-s.cmd`, and set `stream_budget = 2000` in `options.ini`. |
-| **`exit -2147483645`** (`+0x3e42541` in `crashes.log` after title screen) | **Missing texture DB file.** Verify `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes) exists — incomplete game dumps sometimes omit the `graphics\` subfolder. |
-| **`exit -2147483645`** (`+0x247af2d` at `System Init`, Frame 0) | **Custom output resolution assert.** **Fixed in [v4+](https://github.com/larpcity/larp/releases/latest)** (`2560x1440`, `1920x1080`, `1664x936`, `1280x720` now launch cleanly via legacy UI layout + 2 MiB-aligned UI pool sizing). On older builds, delete `resolution = ...` from `settings.ini`. |
-| **`Error: no replacement shaders: none of these folders exists`** | You ran `larp.exe` outside the full Larp package. Place `larp.exe` inside **`Larp\bin\`** next to `shader-replace\`, `dlss\`, and `fsr\`, and launch via `series-s.cmd` / `series-x.cmd`. |
-| **Keyboard / Mouse / Controller doesn't respond at startup** | Wait for the pipeline compilation bar at the top of the screen to finish! For DualSense/controllers, also **close Steam and DS4Windows** so they don't hijack the controller. |
-| **Where is `controls.ini`? / How to transfer Darner saves?** | `controls.ini` is optional — copy [`docs/controls.example.ini`](docs/controls.example.ini) to `Larp\controls.ini` to customize keys. For saves, copy **both** `saves\` and `storage\` into `Larp\data\7952987A\` ([guide](docs/setup-and-quickstart.md#4-migrating-game-saves-darner--victory--foxhound--larp)). |
-| **Missing voice audio on phone calls** | **Fixed in [`v2026.12.05-enhanced-v5`](https://github.com/larpcity/larp/releases/latest) and later releases** — ported `DECODE_CONVERT_OPUS` + `CONVERT_PCM` sample-rate conversion (`xapu.dll`) and XMA2 overlap carry/resume (`acphal.dll`). Update `Larp\bin\larp.exe` to the latest release. |
-
----
-
-## Reporting Bugs (`larp zip-logs`)
-
-If you hit an issue not covered above, generate a log archive. Before sharing, check file names and contents for personal information. The tool masks common Windows and Linux profile paths in text.
-
-```powershell
-& "C:\path\to\Larp\bin\larp.exe" zip-logs
-```
-
-Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver version, CPU, RAM, and launcher (`series-s` / `series-x`) in **[GitHub Issues](https://github.com/larpcity/larp/issues)** or our **[Fluxer Community Channel](https://fluxer.gg/AIsq2bg7)**.
-
----
-
-## What's Added in LarpCity (Up to v1.1.11 / v1.1.11-amd)
-
-### Recent Release Highlights
-- **v1.1.11 (Current Stable — Windows NVIDIA + Linux/Proton, Cache: NONE from `v1.1.7`–`v1.1.10`):**
-  - **Hot Drawn-Pipeline Residency (`drawn-pipelines.txt`):** Records only the graphics pipelines actual draws use (zero hot-path lock contention, saved every 20 s and on exit) and keeps that hot subset resident from your 2nd launch onward — eliminating first-use driving hitches on 16–32 GB PCs without needing 64 GB RAM. Includes a built-in 4 GiB Windows commit-headroom OOM guard, `LARP_PRELOAD=1` skip, and `LARP_KEEP_DRAWN_PIPELINES=0` opt-out.
-- **v1.1.11-amd (AMD Radeon [Pre-release Test]):**
-  - Includes everything from `v1.1.9` + `v1.1.10` + `v1.1.11` (`#819` float null UAV, `drawn-pipelines.txt`, +12% FPS speedups, direct mouse camera, Series S 4K UI cap, auto TAA bypass with FSR, since reverted) **plus**:
-  - **Pixel-shader `WaveReadLaneFirst` heap-index scalarization (#906, `LARP_HEAP_FIRST_LANE=1` on Windows AMD):** targets remaining `0x887A0006` low-VA view-heap page faults on RDNA 2/3/4 (`#151`, `#636`, `#430`) without touching compute shaders.
-  - **AMD `amdxc64.dll` compiler-crash survival (#669, `LARP_COMPILER_GUARD=1`):** catches parallel compiler access violations (`#208`) on worker threads, records bad keys to `warm-bad.txt`, replaces the worker, and caps default AMD workers at 8.
-  - **Opt-in AMD Radeon Anti-Lag 2 (#671, `F10 -> antilag2` or `LARP_ANTILAG2=1`)** and **Windows-only `LARP_NO_LIVE_QUADS` gate (#1039)** fixing `#1087` rainbow glass/glow on RDNA 4 under Linux/Proton.
-- **v1.1.10 (Cache: NONE):**
-  - **Direct 1:1 mouse camera ON by default** for KBM (`LARP_MOUSE_CAMERA=stick` or `0`/`off` to restore right-stick emulation).
-  - **Series S 4K UI overlay swapchain cap (#1071)**, **Series X shorthand sub-4K presets & virtual-HUD UI pool fix (#1024)**, **automatic game TAA bypass with DLSS/FSR/DittoSR (#518, `LARP_KEEP_GAME_TAA=1` opt-out)** (since reverted: under DLSS/FSR/DittoSR the title runs its FidelityFX path instead of TAA2, so there is no second temporal pass to bypass; `taa` at `default` now keeps the title's own value and `LARP_KEEP_GAME_TAA` is gone), **Series S mode 7→6 TAA2 fallback & auto-detected `dlss\`/`fsr\` folders (#444)**, **built-in RTX 40/50 MFG Unlocker `2x`–`6x` (#640)**, **F10 Streamline/larp FG pacing switch (#503)**, **opt-in warmed graphics pipeline residency (#915, `LARP_KEEP_GRAPHICS_PIPELINES=1`, 64 GB+ RAM)**, **bounded parallel DXC builds (#531)**, and 14 maintainer-merged CPU/memory/stability fixes (`#768`, `#778`, `#805`, `#809`, `#911`, `#914`, `#934`, `#939`, `#940`, `#1095`, `#1096`, `#1106`, `#1111`, `#1127`).
-- **v1.1.9 (Cache: NONE):**
-  - **Measured RTX 3070 Ti A/B speedup:** **+12% median FPS** (`20.9 → 23.4`), **-20% p95** (`60.3 → 48.0 ms`), **-21% p99** (`66.6 → 52.7 ms`), **-41% longest spike** (`714.5 → 420.6 ms`) via once-per-submission buffer uploads, AVX2 shadow diffing, lock-free `RangeSet`, and DirectStorage scratch reuse (`#926`, `#899`, `#820`, `#811`, `#827`, `#868`, `#866`).
-  - **RTX 5090 / Blackwell world-entry crash fix (#819)** (typed null UAVs match float channel formats), **8–12 GB VRAM pressure relief (#887, #641 `LARP_KEPT_MIPS_MB=512`)**, stale DLSS history reset (`#590`), and opt-in `LARP_REFLEX_SLEEP=0` (`#871`, `#770`).
-- **v1.1.8 (Cache: NONE):**
-  - Progressive host RAM leak fixed (`#795`, `#826`), 5-second periodic stutters removed (`#464`, `#497`), audio stutter/crackle fixed (`#515`, `#860` `LARP_AUDIO_LOCK=1`), hybrid-GPU laptop auto-selection (`#852`), DualSense R2 stuck-trigger fix (`#875`), 240Hz+ DSC borderless fix (`#804`), native `5120×1440` (`#508`), reversible F10 performance preset (`#824`), Linux/SteamOS/Proton `#755`/`#738`/`#720`/`#498`, and `v1.1.8-amd` live-quads breakthrough (`#353`/`#430`).
-- **v1.1.7:** driver/adapter/PIX-scoped Windows PSO blobs (`#376`), NVIDIA 616.x 40–139 GB `ptxas` OOM leak fix (`#249`/`#452`), RAM-aware 9/12 pipeline workers (~8% faster cold compile) + blob-writer exit flush, configurable `LARP_PIPELINE_CACHE_DIR` / `pipeline_cache_dir` (`#512`), MFG Unlocker auto-Streamline backend (`#492`/`#438`/`#473`), per-minute `memory:` diagnostics (`#468`), Agility SDK loader (`#139`), crash stack-dump/watchdog switches (`#140`), full mouse button mapping, and optional Defender cache exclusion `.bat`.
-- **v1.1.3 – v1.1.6:** `#335` BRDF/LUT drop fix, `#240` d16 integer view fix, `#227` dual-heap (1M + 2M) replacement shaders across all channels, `#153` vehicle auto-center & handbrake, `#296` live ultrawide HUD placement/scale, `#247` AMD loop register reduction, `#320`/`#301`/`#306` cross-page shader/readback/hot-path perf, `#309` `LARP_SKIP_INTRO`/`LARP_SKIP_BINK`, `#211` frame-82 audio lock fix, BC7 texture decode fix, native `3440×1440`, tabbed `F10` menu + live Controls editor, black ground tiles & save safety fixes.
-- **v1.0.6 – v1.1.2:** FULL ready-to-run zips, FG UI/HUD exclusion, MVFG any-GPU frame gen, Streamline FG, DittoSR, direct 1:1 mouse camera & world-map mouse, first-person view (`F7`), wave64 stall-guard retry, Wine/Proton fixes, phone-call Opus/XMA2 audio fix, custom resolutions (`1440p`/`1080p`/`936p`/`720p`), water mosaic fix, aspect-ratio pillarbox, and 9-language UI localisation.
-
-### Core Built-in Features
-- **11-Language UI Localisation (`--lang` / `LARP_LANGUAGE` / `F10` Language Menu):** English, Deutsch, Français, Español, Italiano, Polski, Português (Brasil), Русский, Türkçe, 简体中文, and 繁體中文.
-- **Full Mouse & Keyboard + Live `F10 → Controls` Editor (`LARP_CONTROLS=auto|mnk|pad`):** Raw Input mouse look, direct 1:1 camera, world-map mouse, full mouse-button bindings, keyboard driving toggle, and custom `controls.ini`.
-- **Native DualSense / DualSense Edge / DualShock 4 HID** (USB & Bluetooth) with rumble, lightbar (`LARP_DS_LIGHTBAR`), adaptive triggers (`LARP_DS_TRIGGERS=1`), and PlayStation / PC keycap prompts (`LARP_PROMPTS=auto|playstation|keys|xbox`).
-- **Upscalers & Frame Gen:** DLSS, FSR, DittoSR, MVFG, NVIDIA Streamline FG (`LARP_FG_BACKEND=streamline`, or picked automatically when `LARP_MFG_UNLOCKER=1` and the Streamline files are present), Reflex, HDR10 (`LARP_HDR=1`), live Exposure slider, and `LARP_MFG_UNLOCKER=1`. The multiplier is chosen in the MFG Unlocker menu (Backspace by default), not only in `F10`. Setup: [docs/setup-and-quickstart.md](docs/setup-and-quickstart.md#6-mfg-unlocker-and-streamline-dlss-frame-generation).
-- **Built-in Tools:** `larp nv-profile` (auto NVIDIA shader heap without Profile Inspector), `larp zip-logs` (sanitized log packager), startup hardware/driver advisor, `mods\` DLL/ASI loader, and `LARP_TRAINER=1`.
-
----
-
-## Building from Source
-
-Requirements: Windows 10/11 x64, Rust (`stable`), Visual Studio 2022 C++ Build Tools, and Windows 10/11 SDK (`dxc.exe`).
-
-```powershell
-$env:RUSTUP_TOOLCHAIN = 'stable'
-cargo test --workspace
-cargo build --release -p larp
-# Then copy target\release\larp.exe into your Larp\bin\ folder!
-```
-
-### Running a source build in place
-
-`cargo build --release -p larp` makes `target\release\larp.exe` and compiles the replacement shaders into `target\shader-replace\`, which `target\release\larp.exe` finds on its own. The other runtime files are redistributable SDK files that are not in this repository; they come with the **FULL** release package. Copying `larp.exe` into a FULL package's `Larp\bin\` (above) gives it all of them. To run `target\release\larp.exe` where it was built, give it each piece:
-
-| Runtime piece | Where `larp.exe` looks | For `target\release\larp.exe` |
-|---|---|---|
-| Replacement shaders | `LARP_SHADER_REPLACE`, else `shader-replace\` beside `larp.exe`, else the build tree's `target\shader-replace` | Nothing to do: `target\release\larp.exe` finds `target\shader-replace` on its own (#1897). With a custom `CARGO_TARGET_DIR`, set `LARP_SHADER_REPLACE` to that folder's `shader-replace`. Do not point it at `shaders\replace\`: those are the HLSL sources, and every file there is refused. |
-| Agility SDK (D3D12 runtime) | `D3D12\D3D12Core.dll` beside `larp.exe` | Copy the package's `bin\D3D12\` folder to `target\release\D3D12\`, or take `D3D12Core.dll` and `d3d12SDKLayers.dll` from `build\native\bin\x64\` of the NuGet package [`Microsoft.Direct3D.D3D12` 1.620.2](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2) (the version `apps/larp/src/agility.rs` asks for). Without it, larp runs on Windows' own D3D12 runtime, logs `D3D12 runtime: asking Windows for SDK version ... (no D3D12\D3D12Core.dll beside larp.exe)`, and byte-offset buffer views are off. |
-| DLSS | `LARP_DLSS_PATH`, else `dlss\` beside `larp.exe` | Copy the package's `bin\dlss\` to `target\release\dlss\`, or set `LARP_DLSS_PATH` to it. |
-| FSR | `LARP_FSR_PATH`, else `fsr\` beside `larp.exe` | Copy the package's `bin\fsr\` to `target\release\fsr\`, or set `LARP_FSR_PATH` to it. With neither, FSR is unavailable. |
-| SDL3 (pads, optional) | `LARP_SDL_PATH`'s folder, else `SDL3.dll` beside `larp.exe` | Not in the release package. If you want it (Switch Pro, 8BitDo and generic pads), take `SDL3.dll` from an official SDL 3.4.x or newer Windows x64 release, as in [controls-and-input.md §3](docs/controls-and-input.md#3-other-controllers-via-sdl3-switch-pro-8bitdo-generic-bluetoothusb-pads). Put it in `target\release\`, or set `LARP_SDL_PATH` to its folder. A DualSense read through SDL gets no adaptive triggers or light bar effects. Without it, larp's own backend reads XInput pads and DualSense / DualShock 4 pads over HID. By default it reads the PlayStation pads only while no XInput pad is connected. `LARP_DUALSENSE=1` reads both kinds, and `LARP_DUALSENSE=0` reads no PlayStation pad. |
-
-`larp.exe` links the Visual C++ runtime dynamically (it imports `MSVCP140.dll` and `VCRUNTIME140.dll`). Copied to a PC without the [Visual C++ 2015-2022 x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe), it will not start, so install that there first.
-
-With no DLSS or FSR folder, nothing answers the title's upscaler and its own path runs; on NVIDIA with `series-s` that path can leave the 3D scene black (#81). Give larp the `dlss\` folder (or `LARP_UPSCALER=dlss` with `LARP_DLSS_PATH`) before reporting a black picture from a source build.
-
-A launch from the repository root, in PowerShell:
-
-```powershell
-$env:LARP_DLSS_PATH = 'C:\path\to\dlss'      # folder with nvngx_dlss.dll
-$env:LARP_UPSCALER  = 'dlss'
-& .\target\release\larp.exe run "C:\path\to\game_scarlett_master.exe" --execute --console series-s
-```
-
-See **[CONTRIBUTING.md](CONTRIBUTING.md)** for PR rules, CI checks, and how to join our triage/reviewer team.
-
----
-
-## Credits, Contributors & License
-
-### Upstream Foundations
-- **CNF (`larp` commit `1c2a608`, `GPL-3.0-or-later`)** — original `larp` base preserved untouched on the [`stock-original`](https://github.com/larpcity/larp/tree/stock-original) branch.
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (`GPL-3.0-or-later`).
-- **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, phone audio, direct mouse camera, and Z-ROX controller hold.
-- **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) as behavioral reference.
-
-### Community Contributors & Maintainers
-Huge thanks to everyone whose PRs, debugging, DRED/RGD captures, and hardware testing made LarpCity possible:
-- **Core Reviewers, GPU, Shaders, Memory & Stability:** `@vanya890`, `@ZerefDragnee1l`, `@Kal0s-design`, `@weidana678-star`, `@snakeed`, `@erdtreefaithful`, `@yyc160`, `@kadiratesdev`, `@ambrosia-works`, `@Lakanya`, `@smacket-dev`, `@prikhi`, `@SteamEngineAmur`, `@ExzoTikStyle`, `@unluckiestly`, `@mikakod`, `@az1111mb`, `@HolyRoses`, `@DriifterSelf`, `@Logan1h`, `@iws322112`, `@rtho782`, `@kirksw`, `@talfour`, `@Sans0001010`, `@owsware`, `@Bud-Open`, **Mitto** (`drawn-pipelines.txt` hot-PSO residency design).
-- **AMD RDNA Debugging, Live-Quads Breakthrough & Community Forks:** `@Dyll-Dot`, `@Skilletz-ttv`, `@Spo7ty`, `@iceboerg00` (`larp-amd`), `@Bov3rs` (`larp-amd`), `@Zelbrad` (`VIda-LARP`), `@StormicK` (`larp-amd-linux`), `@MrStuffnStuff` ([`MrStuffnStuff/larp-amd-linux`](https://github.com/MrStuffnStuff/larp-amd-linux)).
-- **Linux / SteamOS / Proton:** `@cadae`, `@r32601366`.
-- **Controls, Input, Ultrawide, UI & Localisation:** `@greedtv92`, `@IndianStalker`, `@Kassadd`, `@860776819`, `@Logard0`, `@Lynat1k`, `@Wraithstalker90`, `@H-Bole`, `@Magn-coder`, `@SheppardX`, `@Omnicrash`, `@compl3xity1337`.
-- **Fluxer Community Moderators:** **Xinsys** (`Xinsys#6772`) and **NotPecunia** (`9soqko#7988`).
-
-Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
-
+| [`rtx3060-linux/tuxlarp`](rtx3060-linux/tuxlarp) / [`tuxlarp.py`](rtx3060-linux/tuxlarp.py) | **Tuxlarp** GTK4 + Libadwaita grafik başlatıcı, tek tıkla DLL/config kurulumu ve canlı sistem kontrolü |
+| [`rtx3060-linux/install-desktop.sh`](rtx3060-linux/install-desktop.sh) | Tuxlarp için uygulama menüsü (`.desktop`) kısayolu kurucusu |
+| [`rtx3060-linux/profile-rtx3060-16gb.env`](rtx3060-linux/profile-rtx3060-16gb.env) | Doğrulanmış tüm `LARP_*` / `VKD3D_CONFIG` ortam değişkenleri |
+| [`rtx3060-linux/launch-quality.sh`](rtx3060-linux/launch-quality.sh) | Terminalden tek komutluk **DLSS Quality (`1280×720`)** başlatıcı + otomatik oturum analizi |
+| [`rtx3060-linux/launch-balanced.sh`](rtx3060-linux/launch-balanced.sh) | Terminalden tek komutluk **DLSS Balanced (`1120×624`)** başlatıcı |
+| [`rtx3060-linux/apply-rtx3060-quality-settings.py`](rtx3060-linux/apply-rtx3060-quality-settings.py) | Yedekli `settings.ini` profil aracı (`quality` / `balanced` / `performance` / `restore`) |
+| [`rtx3060-linux/linux-16gb-tune.sh`](rtx3060-linux/linux-16gb-tune.sh) | 16 GB RAM + zram + THP + NVMe geçici Linux çekirdek ayarı |
+| [`rtx3060-linux/analyze-run.py`](rtx3060-linux/analyze-run.py) | Saf oynanış / `p99` / `>100 ms` / `LARP_PREP_PROFILE` log analiz ve A/B karşılaştırma aracı |

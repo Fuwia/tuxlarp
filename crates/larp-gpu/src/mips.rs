@@ -228,7 +228,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -634,15 +634,29 @@ pub fn hand_out(range: &Range) -> u64 {
         loaded: None,
     };
     let mips = levels_of(&record);
-    with_mips(|m| {
+    let inputs = TrimInputs::gather(false);
+    let mut evicted = Vec::new();
+    let mut need_retry = false;
+    let handle = with_mips(|m| {
         open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)));
-        insert(m, record)
-    })
+        insert(m, record, &inputs, &mut evicted, &mut need_retry)
+    });
+    drop(evicted);
+    if need_retry {
+        trim_outside_lock(true);
+    }
+    handle
 }
 
 /// `record` under a handle of its own: [`HANDLE`] (no record's) when every
 /// index is in use.
-fn insert(m: &mut Mips, record: Record) -> u64 {
+fn insert(
+    m: &mut Mips,
+    record: Record,
+    inputs: &TrimInputs,
+    evicted: &mut Vec<Stored>,
+    need_retry: &mut bool,
+) -> u64 {
     let index = match m.free.pop_front() {
         Some(i) => i,
         None if m.slots.len() < 1 << INDEX_BITS => {
@@ -651,7 +665,7 @@ fn insert(m: &mut Mips, record: Record) -> u64 {
         }
         None => {
             premise(UNKNOWN, || "every handle index is in use: a handle of no record is handed out".into());
-            let_go(&mut m.store, &record);
+            let_go(&mut m.store, &record, inputs, evicted, need_retry);
             return HANDLE;
         }
     };
@@ -794,6 +808,9 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
 /// ([`read_into`]): the change is complete when they have all landed, at
 /// once if there is none.
 pub fn issued(handle: u64) {
+    let inputs = TrimInputs::gather(false);
+    let mut evicted = Vec::new();
+    let mut need_retry = false;
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
             return premise(kind, || format!("issued({handle:#x})"));
@@ -803,8 +820,12 @@ pub fn issued(handle: u64) {
             Some(c) => c.issued = true,
             None => return premise(NO_CHANGE, || format!("issued({handle:#x}) with no change open")),
         }
-        advance(&mut m.store, handle, r);
+        advance(&mut m.store, handle, r, &inputs, &mut evicted, &mut need_retry);
     });
+    drop(evicted);
+    if need_retry {
+        trim_outside_lock(true);
+    }
 }
 
 /// Whether a read into the handle is still to land (the title's question
@@ -823,6 +844,9 @@ pub fn reads_pending(handle: u64) -> bool {
 /// The handle is the title's no longer. Its texture is freed when no
 /// submission in flight can read it and no slot shows it.
 pub fn release(handle: u64) {
+    let inputs = TrimInputs::gather(false);
+    let mut evicted = Vec::new();
+    let mut need_retry = false;
     with_mips(|m| {
         let pending = match mip_record(m, handle) {
             Ok(r) => r.changes.iter().any(|c| c.open > 0),
@@ -833,22 +857,32 @@ pub fn release(handle: u64) {
         }
         add(RELEASED, 1);
         if let Ok(r) = record_in(&mut m.slots, handle) {
-            let_go(&mut m.store, r);
+            let_go(&mut m.store, r, &inputs, &mut evicted, &mut need_retry);
         }
         free(m, handle);
     });
+    drop(evicted);
+    if need_retry {
+        trim_outside_lock(true);
+    }
 }
 
 /// The store's textures `r` uses (its found changes', the one it shows) are
 /// let go: those no other user holds are kept ([`Store::release`]).
-fn let_go(store: &mut Store, r: &Record) {
+fn let_go(
+    store: &mut Store,
+    r: &Record,
+    inputs: &TrimInputs,
+    evicted: &mut Vec<Stored>,
+    need_retry: &mut bool,
+) {
     for c in r.changes.iter().filter(|c| c.found) {
         if let (Some(name), Some(hosted)) = (c.name, &c.hosted) {
-            store.release(name, hosted);
+            *need_retry |= store.release(name, hosted, inputs, evicted);
         }
     }
     if let (Some(name), Some((_, _, hosted))) = (r.shown_name, &r.shown) {
-        store.release(name, hosted);
+        *need_retry |= store.release(name, hosted, inputs, evicted);
     }
 }
 
@@ -988,6 +1022,9 @@ pub fn landed(into: Destination, ok: bool) {
         Check(Box<Check>, Image),
     }
     type Image = Option<(Option<larp_formats::texture::Layout>, u32)>;
+    let inputs = TrimInputs::gather(false);
+    let mut evicted = Vec::new();
+    let mut need_retry = false;
     let complete = with_mips(|m| {
         // The hold keeps the memory, so no other buffer starts at its
         // address: the entry there, if any, is the hold's buffer. None: every
@@ -1051,9 +1088,13 @@ pub fn landed(into: Destination, ok: bool) {
         }
         // (Nothing to detile: the change goes on without it.)
         c.open -= 1;
-        advance(&mut m.store, handle, r);
+        advance(&mut m.store, handle, r, &inputs, &mut evicted, &mut need_retry);
         None
     });
+    drop(evicted);
+    if need_retry {
+        trim_outside_lock(true);
+    }
     let Some((b, work)) = complete else { return };
     let handle = b.handle;
     let shifted_image = |image: Image| match image {
@@ -1082,6 +1123,9 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            if d.upload.is_some() {
+                made_ahead(&hosted);
+            }
             (id, d, shape, new, origin)
         }
     };
@@ -1107,6 +1151,9 @@ pub fn landed(into: Destination, ok: bool) {
     // to its memory with it, which the memory outlives while a request still
     // holds it.
     drop(b);
+    let inputs = TrimInputs::gather(false);
+    let mut evicted = Vec::new();
+    let mut need_retry = false;
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
@@ -1123,8 +1170,151 @@ pub fn landed(into: Destination, ok: bool) {
         c.done.extend(d.done);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
-        advance(&mut m.store, handle, r);
+        advance(&mut m.store, handle, r, &inputs, &mut evicted, &mut need_retry);
     });
+    drop(evicted);
+    if need_retry {
+        trim_outside_lock(true);
+    }
+}
+
+/// Has `hosted`'s host texture made ahead of the drain that records its
+/// upload (`Host::mips_send`), which would otherwise make it on the submit
+/// thread in the middle of recording its list: tens of microseconds each,
+/// thousands at once while the city streams in. Made on one thread of its
+/// own ([`Ahead`]), not here: the threads that detile reads are the
+/// storage threads, sixteen of them, and all making textures at once they
+/// wait on the allocator's lock (`crate::texheap`) about five times as
+/// long as one alone.
+///
+/// Each is given once, and at most [`EARLY_MOST`] wait to be made, or
+/// wait for their drain once made early; past that, and if there is no
+/// thread, it is left to the drain. One not made yet when the drain needs
+/// it is made (or waited for) there, as before. A making early that the
+/// host has no memory for is not kept: the drain tries again.
+fn made_ahead(hosted: &Arc<Hosted>) {
+    if hosted.made().is_some() || hosted.unmade() || !hosted.give_early() {
+        return;
+    }
+    static MAKER: OnceLock<Option<Ahead<Arc<Hosted>>>> = OnceLock::new();
+    let maker = MAKER.get_or_init(|| Ahead::start("larp-mips-textures", EARLY_MOST as usize, make_early));
+    let given = maker.as_ref().map_or(Given::Stopped, |maker| maker.give(hosted.clone()));
+    if given != Given::Queued {
+        add(if given == Given::Full { EARLY_FULL } else { EARLY_NO_THREAD }, 1);
+        hosted.not_given_early();
+    }
+}
+
+/// Makes the texture of one given to [`made_ahead`], on its thread.
+fn make_early(hosted: Arc<Hosted>) {
+    use crate::texevents::MadeEarly;
+    // (Given once, the queue held one reference: one no change or op holds
+    // any more needs none.)
+    if Arc::strong_count(&hosted) <= 1 {
+        add(EARLY_UNHELD, 1);
+        hosted.early_dealt_with();
+        return;
+    }
+    // (As many, or as many bytes, made early wait for their drain already,
+    // or its size is not known: the drain makes this one, as it would
+    // with none made early. Only this thread adds to them: what it lets
+    // in stays within both.)
+    let room = hosted
+        .bytes_estimate()
+        .is_some_and(|bytes| crate::texevents::early_has_room(bytes, EARLY_MOST, EARLY_BYTES_MOST));
+    if !room {
+        let full = crate::texevents::early_undrained().count >= EARLY_MOST;
+        add(if full { EARLY_HELD_BACK } else { EARLY_HELD_BYTES }, 1);
+        hosted.not_given_early();
+        return;
+    }
+    let made = hosted.make_early();
+    add(
+        match made {
+            MadeEarly::Made => EARLY_MADE,
+            MadeEarly::NotMade => EARLY_NOT_MADE,
+            MadeEarly::Already => EARLY_ALREADY,
+        },
+        1,
+    );
+    hosted.early_dealt_with();
+}
+
+/// Textures that wait to be made early, or made early wait for their
+/// drain, at most ([`made_ahead`]): bounds what making early puts on the
+/// card ahead of the drain. The drive that streamed the city in drained
+/// about 56 a frame.
+const EARLY_MOST: u64 = 256;
+
+/// Bytes of textures made early and waiting for their drain, at most
+/// ([`made_ahead`]): what making early may put on the card ahead of the
+/// drain, whatever their sizes (the count above alone would let 256 large
+/// ones through). Under 1% of a card of 8 GB.
+const EARLY_BYTES_MOST: u64 = 64 << 20;
+
+/// What [`Ahead::give`] did with a thing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Given {
+    /// It is done after what was given before it.
+    Queued,
+    /// As many as the queue holds wait already: not taken.
+    Full,
+    /// The thread is not running: not taken.
+    Stopped,
+}
+
+/// Work given from any thread and done on one thread of its own, in the
+/// order given, with at most a set number waiting ([`made_ahead`]).
+struct Ahead<T> {
+    to: std::sync::mpsc::SyncSender<T>,
+    name: &'static str,
+    /// It was said that the thread stopped.
+    stop_said: std::sync::atomic::AtomicBool,
+}
+
+impl<T: Send + 'static> Ahead<T> {
+    /// The thread, named `name`, doing `work` with each thing given, at
+    /// most `most` waiting; `None`, said once, if it could not be started.
+    /// A panic in `work` is said once and counted, and the thread goes on
+    /// to the next thing.
+    fn start(name: &'static str, most: usize, work: impl Fn(T) + Send + 'static) -> Option<Ahead<T>> {
+        let (to, from) = std::sync::mpsc::sync_channel::<T>(most);
+        let run = move || {
+            larp_tracy::thread_name(name);
+            let mut panics = 0u64;
+            while let Ok(thing) = from.recv() {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(thing))).is_err() {
+                    panics += 1;
+                    if panics == 1 {
+                        tracing::error!("{name}: its work panicked; it goes on with the next (said once; counted)");
+                    }
+                    add(EARLY_PANICKED, 1);
+                }
+            }
+        };
+        match std::thread::Builder::new().name(name.into()).spawn(run) {
+            Ok(_) => Some(Ahead { to, name, stop_said: Default::default() }),
+            Err(e) => {
+                tracing::warn!(error = %e, "{name}: no thread of its own: its work is left undone");
+                None
+            }
+        }
+    }
+
+    /// `thing` is done after what was given before it, if it was taken.
+    fn give(&self, thing: T) -> Given {
+        match self.to.try_send(thing) {
+            Ok(()) => Given::Queued,
+            Err(std::sync::mpsc::TrySendError::Full(_)) => Given::Full,
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                if !self.stop_said.swap(true, Relaxed) {
+                    let name = self.name;
+                    tracing::error!("{name}: its thread stopped: its work is left undone from here on (said once)");
+                }
+                Given::Stopped
+            }
+        }
+    }
 }
 
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
@@ -1413,10 +1603,17 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
 
 /// Completes `r`'s changes that are complete, oldest first: each only once
 /// the one before it is.
-fn advance(store: &mut Store, handle: u64, r: &mut Record) {
+fn advance(
+    store: &mut Store,
+    handle: u64,
+    r: &mut Record,
+    inputs: &TrimInputs,
+    evicted: &mut Vec<Stored>,
+    need_retry: &mut bool,
+) {
     while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
         let Some(c) = r.changes.pop_front() else { break };
-        complete(store, handle, r, c);
+        complete(store, handle, r, c, inputs, evicted, need_retry);
     }
 }
 
@@ -1427,18 +1624,26 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
 /// holds every piece of its levels; the texture shown before is let go
 /// ([`Store::release`]). A change found in the store shows its texture with
 /// no copy (module comment, "Kept textures": the order).
-fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
+fn complete(
+    store: &mut Store,
+    handle: u64,
+    r: &mut Record,
+    c: Change,
+    inputs: &TrimInputs,
+    evicted: &mut Vec<Stored>,
+    need_retry: &mut bool,
+) {
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
     if c.found {
         let Some(name) = c.name else { return };
         // The texture it shows already: the change's hold is let go.
         if r.shown.as_ref().is_some_and(|(_, _, h)| Arc::ptr_eq(h, &hosted)) {
-            store.release(name, &hosted);
+            *need_retry |= store.release(name, &hosted, inputs, evicted);
             return;
         }
         exchange(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new());
         if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
-            store.release(old_name, old);
+            *need_retry |= store.release(old_name, old, inputs, evicted);
         }
         r.shown = Some((c.first, shape, hosted));
         (r.shown_name, r.shown_whole, r.shown_hashes) = (Some(name), true, c.found_hashes);
@@ -1510,11 +1715,11 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
-        Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone()).then_some(name),
+        Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone(), evicted).then_some(name),
         _ => None,
     };
     if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
-        store.release(old_name, old);
+        *need_retry |= store.release(old_name, old, inputs, evicted);
     }
     r.shown = Some((c.first, shape, hosted));
     (r.shown_name, r.shown_whole, r.shown_hashes) = (indexed, whole, hashes);
@@ -1586,6 +1791,39 @@ struct Stored {
     hashes: Option<Arc<Hashes>>,
 }
 
+static KEPT_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+#[derive(Clone, Copy)]
+struct TrimInputs {
+    frame: u64,
+    finished: u64,
+    started: u64,
+    figures: Option<Option<crate::cardmem::Figures>>,
+    texheap: Option<[u64; 2]>,
+}
+
+impl TrimInputs {
+    /// Gathers card-memory and texheap figures outside `MIPS.lock()`.
+    fn gather(force: bool) -> Self {
+        let frame = crate::frame::current();
+        let finished = crate::host::finished();
+        let started = crate::host::started();
+        let (figures, texheap) = if force || (KEPT_NONEMPTY.load(Relaxed) && LAST_TRIM_FRAME.load(Relaxed) != frame) {
+            let figures = crate::cardmem::figures();
+            let texheap = if figures.is_some_and(|f| f.used.saturating_add(f.reserve()) > f.target()) {
+                crate::texheap::bytes()
+            } else {
+                None
+            };
+            (Some(figures), texheap)
+        } else {
+            (None, None)
+        };
+        TrimInputs { frame, finished, started, figures, texheap }
+    }
+}
+
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
@@ -1605,6 +1843,10 @@ struct Store {
 }
 
 impl Store {
+    fn sync_flags(&self) {
+        KEPT_NONEMPTY.store(!self.kept.is_empty(), Relaxed);
+    }
+
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
@@ -1625,6 +1867,7 @@ impl Store {
             add(NOT_FOUND, 1);
             return None;
         }
+        let sync = s.users == 0;
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
@@ -1633,15 +1876,26 @@ impl Store {
             add(FROM_SHOWN, 1);
         }
         s.users += 1;
-        Some((s.hosted.clone(), s.hashes.clone()))
+        let found = (s.hosted.clone(), s.hashes.clone());
+        if sync {
+            self.sync_flags();
+        }
+        Some(found)
     }
 
     /// `hosted`, a complete texture of `name` that a handle shows from now
     /// on, made by a change that was not found: the store's, with that
     /// handle its user, unless a texture of the name has users already (it
     /// was read again while another was on its way: shown, not indexed). A
-    /// kept one of the name is dropped for it.
-    fn enter(&mut self, name: Name, key: [u32; 14], hosted: &Arc<Hosted>, hashes: Option<Arc<Hashes>>) -> bool {
+    /// kept one of the name is dropped for it (into `evicted`).
+    fn enter(
+        &mut self,
+        name: Name,
+        key: [u32; 14],
+        hosted: &Arc<Hosted>,
+        hashes: Option<Arc<Hashes>>,
+        evicted: &mut Vec<Stored>,
+    ) -> bool {
         if let Some(s) = self.by_name.get(&name) {
             if s.users > 0 {
                 add(NOT_INDEXED, 1);
@@ -1649,78 +1903,108 @@ impl Store {
             }
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            self.sync_flags();
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        if let Some(prev) =
+            self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes })
+        {
+            evicted.push(prev);
+        }
         true
     }
 
     /// One user of `name`'s texture `hosted` lets it go (a handle released,
     /// another texture shown in its place, a found change discarded). With
     /// none left it is kept, if the host made it; else it leaves the store.
-    fn release(&mut self, name: Name, hosted: &Arc<Hosted>) {
-        let Some(s) = self.by_name.get_mut(&name).filter(|s| Arc::ptr_eq(&s.hosted, hosted)) else { return };
+    fn release(
+        &mut self,
+        name: Name,
+        hosted: &Arc<Hosted>,
+        inputs: &TrimInputs,
+        evicted: &mut Vec<Stored>,
+    ) -> bool {
+        let Some(s) = self.by_name.get_mut(&name).filter(|s| Arc::ptr_eq(&s.hosted, hosted)) else { return false };
         s.users = s.users.saturating_sub(1);
         if s.users > 0 {
-            return;
+            return false;
         }
         let Some(bytes) = s.hosted.bytes() else {
-            self.by_name.remove(&name);
-            return;
+            if let Some(removed) = self.by_name.remove(&name) {
+                evicted.push(removed);
+            }
+            return false;
         };
         self.tick += 1;
         (s.since, s.bytes) = (self.tick, bytes);
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
+        self.sync_flags();
         add(KEPT_ENTERED, 1);
-        self.trim();
+        self.trim(inputs, evicted)
     }
 
     /// Drops kept textures, least recently kept first, until the host
     /// textures' heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
     /// not have gone yet count as free). With no budget reported, nothing
-    /// is kept. The card is queried once a frame. The ceiling is enforced
-    /// at every keep because a frame can release tens of textures.
-    fn trim(&mut self) {
+    /// is kept. The card is queried once a frame outside `MIPS.lock()`.
+    /// Evicted entries are collected into `evicted` so their drops happen
+    /// after `MIPS.lock()` is released. Returns `true` if a per-frame query
+    /// was skipped before lock acquisition and must be retried.
+    fn trim(&mut self, inputs: &TrimInputs, evicted: &mut Vec<Stored>) -> bool {
         if self.kept.is_empty() {
-            return;
+            self.sync_flags();
+            return false;
         }
-        let frame = crate::frame::current();
-        if self.looked == Some(frame) {
-            self.trim_to_limit(frame);
-            return;
+        if self.looked == Some(inputs.frame) {
+            self.trim_to_limit(inputs.frame, inputs.started, evicted);
+            self.sync_flags();
+            return false;
         }
-        self.looked = Some(frame);
-        let finished = crate::host::finished();
-        self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        let Some(f) = crate::cardmem::figures() else {
+        let Some(figures) = inputs.figures else {
+            self.trim_to_limit(inputs.frame, inputs.started, evicted);
+            self.sync_flags();
+            return !self.kept.is_empty();
+        };
+        self.looked = Some(inputs.frame);
+        LAST_TRIM_FRAME.store(inputs.frame, Relaxed);
+        self.going
+            .retain(|&(started, at, _)| inputs.finished < started || inputs.frame < at + GOING_FRAMES);
+        let Some(f) = figures else {
             premise(KEPT_NO_BUDGET, || {
                 "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
                     .into()
             });
             self.limit = kept_limit(None, kept_cap());
-            self.trim_to_limit(frame);
-            return;
+            self.trim_to_limit(inputs.frame, inputs.started, evicted);
+            self.sync_flags();
+            return false;
         };
         self.limit = kept_limit(Some(f.target()), kept_cap());
-        self.trim_to_limit(frame);
+        self.trim_to_limit(inputs.frame, inputs.started, evicted);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
-            return;
+            self.sync_flags();
+            return false;
         }
-        let Some([heaps, taken]) = crate::texheap::bytes() else { return };
+        let Some([heaps, taken]) = inputs.texheap else {
+            self.sync_flags();
+            return false;
+        };
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
+            let Some(bytes) = self.drop_oldest(inputs.frame, inputs.started, evicted) else { break };
             free += bytes;
         }
+        self.sync_flags();
+        false
     }
 
-    fn trim_to_limit(&mut self, frame: u64) {
+    fn trim_to_limit(&mut self, frame: u64, started: u64, evicted: &mut Vec<Stored>) {
         while self.limit == 0 || self.kept_bytes > self.limit {
-            if self.drop_oldest(frame).is_none() {
+            if self.drop_oldest(frame, started, evicted).is_none() {
                 break;
             }
         }
@@ -1728,16 +2012,18 @@ impl Store {
 
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept.
-    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+    fn drop_oldest(&mut self, frame: u64, started: u64, evicted: &mut Vec<Stored>) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
-        self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        let bytes = s.bytes;
+        self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
+        self.going.push_back((started, frame, bytes));
         add(DROPPED, 1);
-        add(DROPPED_BYTES, s.bytes);
+        add(DROPPED_BYTES, bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
-        Some(s.bytes)
+        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, bytes);
+        evicted.push(s);
+        Some(bytes)
     }
 }
 
@@ -1767,6 +2053,102 @@ fn kept_cap() -> Option<u64> {
 fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
     let mb: u64 = value?.trim().parse().ok()?;
     Some(mb.min(1 << 20) << 20)
+}
+
+#[cfg(test)]
+mod ahead_tests {
+    use super::{Ahead, Given};
+    use std::sync::{Arc, Mutex, mpsc};
+
+    /// What threads give is done on the one thread, each giver's in the
+    /// order it gave them, none lost: the storage threads hand the mip
+    /// handles' textures to be made there, off the allocator's lock they
+    /// would otherwise all wait on at once.
+    #[test]
+    fn work_given_from_many_threads_is_done_on_one_in_each_givers_order() {
+        let done: Arc<Mutex<Vec<(std::thread::ThreadId, usize, usize)>>> = Arc::default();
+        let (finished, all_done) = mpsc::channel();
+        let ahead = {
+            let done = done.clone();
+            Ahead::start("ahead-test", 16 * 500, move |(giver, n): (usize, usize)| {
+                let mut done = done.lock().unwrap();
+                done.push((std::thread::current().id(), giver, n));
+                if done.len() == 16 * 500 {
+                    finished.send(()).unwrap();
+                }
+            })
+            .expect("a thread")
+        };
+        let ahead = Arc::new(ahead);
+        let givers: Vec<_> = (0..16)
+            .map(|giver| {
+                let ahead = ahead.clone();
+                std::thread::spawn(move || {
+                    for n in 0..500 {
+                        assert_eq!(ahead.give((giver, n)), Given::Queued);
+                    }
+                    std::thread::current().id()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect();
+        all_done.recv_timeout(std::time::Duration::from_secs(10)).expect("all done");
+        let done = done.lock().unwrap();
+        assert_eq!(done.len(), 16 * 500);
+        let worker = done[0].0;
+        assert!(done.iter().all(|&(t, _, _)| t == worker), "all on one thread");
+        assert!(!givers.contains(&worker) && worker != std::thread::current().id(), "not a giver's thread");
+        for giver in 0..16 {
+            let order: Vec<usize> = done.iter().filter(|d| d.1 == giver).map(|d| d.2).collect();
+            assert_eq!(order, (0..500).collect::<Vec<_>>(), "giver {giver} in order");
+        }
+    }
+
+    /// No more than the most given wait: past that a thing is not taken
+    /// (the drain makes its texture), and what was taken is still done.
+    #[test]
+    fn past_the_most_waiting_a_thing_is_not_taken() {
+        let (go, wait) = mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let (done, all_done) = mpsc::channel();
+        let ahead = Ahead::start("ahead-test-most", 2, move |n: u32| {
+            wait.lock().unwrap().recv().unwrap();
+            done.send(n).unwrap();
+        })
+        .expect("a thread");
+        let given: Vec<Given> = (0..8).map(|n| ahead.give(n)).collect();
+        // One may be taken off the queue already: at most 3 in all.
+        let queued = given.iter().filter(|&&g| g == Given::Queued).count();
+        assert!((2..=3).contains(&queued), "{given:?}");
+        assert!(given[queued..].iter().all(|&g| g == Given::Full), "{given:?}");
+        for _ in 0..queued {
+            go.send(()).unwrap();
+        }
+        let ten = std::time::Duration::from_secs(10);
+        let got: Vec<u32> = (0..queued).map(|_| all_done.recv_timeout(ten).unwrap()).collect();
+        assert_eq!(got, (0..queued as u32).collect::<Vec<_>>());
+    }
+
+    /// A panic in the work is not the thread's end: it goes on with the
+    /// next thing, and takes more.
+    #[test]
+    fn a_panic_in_the_work_does_not_stop_the_thread() {
+        let (done, all_done) = mpsc::channel();
+        let ahead = Ahead::start("ahead-test-panic", 4, move |n: u32| {
+            if n == 0 {
+                panic!("the work panics");
+            }
+            done.send(n).unwrap();
+        })
+        .expect("a thread");
+        assert_eq!(ahead.give(0), Given::Queued);
+        assert_eq!(ahead.give(1), Given::Queued);
+        assert_eq!(all_done.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), 1);
+        assert_eq!(ahead.give(2), Given::Queued);
+        assert_eq!(all_done.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), 2);
+    }
 }
 
 #[cfg(test)]
@@ -1801,6 +2183,85 @@ mod kept_cap_tests {
         // Never overflows.
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
     }
+
+    #[test]
+    fn store_trim_collects_evicted_entries_until_dropped_outside_lock() {
+        let mut desc = [0u32; 14];
+        desc[0] = 3;
+        desc[2] = 4;
+        desc[4] = 4;
+        desc[6] = 1;
+        desc[7] = 1;
+        desc[8] = 87;
+        let shape = crate::texevents::handle_shape(&crate::resource::placed_desc_key(&desc), 0);
+        let _ = shape;
+
+        // Construct empty `Hosted` instances (no GPU device needed) wrapped in `Arc`.
+        let mut store = super::Store::default();
+        let make_name = |i: u32| super::Name { path: i, index: i, first: 0 };
+        let key = [0u32; 14];
+        let dummy_desc = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC::default();
+        let mut weaks = Vec::new();
+        for i in 1..=3u32 {
+            let hosted = std::sync::Arc::new(crate::texevents::Hosted::for_test(dummy_desc, key));
+            weaks.push(std::sync::Arc::downgrade(&hosted));
+            store.tick += 1;
+            let name = make_name(i);
+            store.kept.insert(store.tick, name);
+            store.kept_bytes += 100 << 20;
+            store.by_name.insert(
+                name,
+                super::Stored {
+                    hosted,
+                    key,
+                    users: 0,
+                    since: store.tick,
+                    bytes: 100 << 20,
+                    hashes: None,
+                },
+            );
+        }
+        store.sync_flags();
+        assert_eq!(store.kept.len(), 3);
+
+        // 1. Trim under `budget = 1 GiB` (`kept_limit = 128 MiB`):
+        //    evicts the 2 oldest entries (300 MiB -> 100 MiB) into `evicted` without
+        //    dropping `Hosted` inside `Store::trim`.
+        let inputs = super::TrimInputs {
+            frame: 10,
+            finished: 0,
+            started: 1,
+            figures: Some(Some(crate::cardmem::Figures { budget: 1 << 30, system: 1 << 30, used: 256 << 20 })),
+            texheap: None,
+        };
+        let mut evicted = Vec::new();
+        assert!(!store.trim(&inputs, &mut evicted));
+        assert_eq!(evicted.len(), 2);
+        assert_eq!(store.kept.len(), 1);
+        assert_eq!(store.kept_bytes, 100 << 20);
+        // Evicted `Hosted` arcs must still stay alive in `evicted` until dropped after unlock.
+        assert!(weaks[0].strong_count() == 1 && weaks[1].strong_count() == 1);
+        drop(evicted);
+        assert!(weaks[0].strong_count() == 0 && weaks[1].strong_count() == 0);
+        assert_eq!(weaks[2].strong_count(), 1);
+
+        // 2. Later frame after `GOING_FRAMES` with texheap pressure (`asked > free`): evicts the remaining entry.
+        let inputs_pressure = super::TrimInputs {
+            frame: 15,
+            finished: 1,
+            started: 2,
+            figures: Some(Some(crate::cardmem::Figures { budget: 1 << 30, system: 1 << 30, used: 900 << 20 })),
+            texheap: Some([100 << 20, 100 << 20]),
+        };
+        let mut evicted = Vec::new();
+        assert!(!store.trim(&inputs_pressure, &mut evicted));
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(store.kept.len(), 0);
+        assert_eq!(store.kept_bytes, 0);
+        assert_eq!(weaks[2].strong_count(), 1);
+        drop(evicted);
+        assert_eq!(weaks[2].strong_count(), 0);
+    }
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
 /// handles' lock.
@@ -1808,10 +2269,23 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
+fn trim_outside_lock(force_query: bool) {
+    let inputs = TrimInputs::gather(force_query);
+    let mut evicted = Vec::new();
+    let need_retry = with_mips(|m| m.store.trim(&inputs, &mut evicted));
+    drop(evicted);
+    if need_retry && !force_query {
+        let inputs = TrimInputs::gather(true);
+        let mut evicted = Vec::new();
+        let _ = with_mips(|m| m.store.trim(&inputs, &mut evicted));
+        drop(evicted);
+    }
+}
+
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`).
 pub(crate) fn submission() {
-    with_mips(|m| m.store.trim());
+    trim_outside_lock(false);
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
@@ -1974,6 +2448,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+            if d.upload.is_some() {
+                made_ahead(hosted);
+            }
             let layout = shape.layout();
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
@@ -2002,8 +2479,11 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             )
         }),
     }
+    let inputs = TrimInputs::gather(false);
+    let mut evicted = Vec::new();
+    let mut need_retry = false;
     let handle = with_mips(|m| {
-        let handle = insert(m, record);
+        let handle = insert(m, record, &inputs, &mut evicted, &mut need_retry);
         if handle == HANDLE {
             return handle;
         }
@@ -2019,6 +2499,10 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         }
         handle
     });
+    drop(evicted);
+    if need_retry {
+        trim_outside_lock(true);
+    }
     if handle != HANDLE {
         NOTES.with(|n| n.borrow_mut().push((handle, l.memory, l.size as usize)));
     }
@@ -2678,7 +3162,16 @@ const NOT_INDEXED: usize = 40;
 const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
-const COUNTS: usize = 44;
+const EARLY_MADE: usize = 44;
+const EARLY_NOT_MADE: usize = 45;
+const EARLY_ALREADY: usize = 46;
+const EARLY_UNHELD: usize = 47;
+const EARLY_HELD_BACK: usize = 48;
+const EARLY_FULL: usize = 49;
+const EARLY_NO_THREAD: usize = 50;
+const EARLY_PANICKED: usize = 51;
+const EARLY_HELD_BYTES: usize = 52;
+const COUNTS: usize = 53;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -2748,6 +3241,34 @@ pub(crate) fn line(frames: f64) {
                 c[OUTSIDE_ARENA],
                 mb(OUTSIDE_BYTES),
                 c[NOTES_UNUSED],
+            );
+        }
+        let [waits, wait_ns, wait_most_ns] = crate::texevents::early_waits();
+        if (EARLY_MADE..=EARLY_HELD_BYTES).any(|i| c[i] > 0.0) || waits > 0 {
+            let u = crate::texevents::early_undrained();
+            tracing::debug!(
+                "mip handles' textures made early per frame: made {:.2}, the host had no memory for {:.2} (left to the \
+                 drain), made already {:.2}, held by nothing {:.2}; not made early: {EARLY_MOST} made early waiting \
+                 for their drain {:.2}, {} MB of them {:.2}, the queue full {:.2}, no thread {:.2}; panics {:.2}; made \
+                 early and not drained now {} ({:.1} MB), at most {} and {:.1} MB; drains that waited for one being \
+                 made early {:.3} ({waits} in all, {:.1} us each, at most {:.1} us)",
+                c[EARLY_MADE],
+                c[EARLY_NOT_MADE],
+                c[EARLY_ALREADY],
+                c[EARLY_UNHELD],
+                c[EARLY_HELD_BACK],
+                EARLY_BYTES_MOST >> 20,
+                c[EARLY_HELD_BYTES],
+                c[EARLY_FULL],
+                c[EARLY_NO_THREAD],
+                c[EARLY_PANICKED],
+                u.count,
+                u.bytes as f64 / 1048576.0,
+                u.count_most,
+                u.bytes_most as f64 / 1048576.0,
+                waits as f64 / frames,
+                wait_ns as f64 / 1e3 / waits.max(1) as f64,
+                wait_most_ns as f64 / 1e3,
             );
         }
         let (kept, kept_bytes, stored) = with_mips(|m| (m.store.kept.len(), m.store.kept_bytes, m.store.by_name.len()));

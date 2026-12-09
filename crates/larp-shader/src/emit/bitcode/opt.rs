@@ -66,6 +66,11 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// Intra-block Wave32 dead / redundant `dx.op.barrier` elimination
+/// (`LARP_W32_BARRIER_OPT`): drops covered adjacent barriers, read-after-read
+/// TGSM-only `barrier(9)` between LDS loads, and dead trailing TGSM-only
+/// `barrier(9)` before `Term::Ret`.
+pub const BARRIERS: u32 = 128;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
 /// Every pass.
@@ -459,16 +464,138 @@ pub(super) fn effect(f: &Func) -> Effect {
     }
 }
 
+/// Root address space of a pointer operand traced through `Op::Gep` chains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PtrRoot {
+    /// Initialized constant table global (immutable).
+    ConstGlobal,
+    /// Thread-group shared memory global (`space == 3`, LDS/TGSM).
+    SharedGlobal,
+    /// Any other pointer (conservative).
+    Unknown,
+}
+
+/// Intra-block `dx.op.barrier(mode)` state machine for [`BARRIERS`]:
+/// 1. Adjacent covered barrier: `B1(m1) -> [Effect::Pure*] -> B2(m2)` with
+///    `(m2 & m1) == m2` drops `B2`.
+/// 2. Read-after-read TGSM-only middle barrier:
+///    `B_anchor(m & 9 == 9) -> [>=1 LDS load] -> B_mid(9) -> [>=1 LDS load] -> B_end(m & 9 == 9) | Ret`
+///    (with only pure ops, proven read-only SRV loads, or lane ops in between) drops `B_mid`.
+/// 3. Dead trailing TGSM-only barrier before `Term::Ret`:
+///    `B_tail(mode)` with `(mode & 1) != 0 && (mode & !(1 | 8)) == 0` (explicitly
+///    excluding UAV/device fence bits `2 | 4` and fence-only `mode == 8`) followed
+///    only by pure ops / const-table loads / proven read-only SRV reads / non-LDS
+///    non-atomic sink stores and ending in `Term::Ret` drops `B_tail`.
+#[derive(Default)]
+struct BarrierState {
+    adj: Option<u64>,
+    rar: RarState,
+    dead_tail: Option<usize>,
+}
+
+#[derive(Default, Clone, Copy)]
+enum RarState {
+    #[default]
+    None,
+    AfterAnchor {
+        anchor_mode: u64,
+        saw_lds_load: bool,
+    },
+    AfterMid {
+        anchor_mode: u64,
+        mid_mode: u64,
+        mid_pos: usize,
+        saw_lds_load: bool,
+    },
+    TailBeforeRet {
+        mid_pos: usize,
+    },
+}
+
+impl BarrierState {
+    fn reset(&mut self) {
+        self.adj = None;
+        self.rar = RarState::None;
+        self.dead_tail = None;
+    }
+
+    fn is_group_tgsm_only(mode: u64) -> bool {
+        (mode & 1) != 0 && (mode & !(1 | 8)) == 0
+    }
+
+    fn on_load(&mut self, root: PtrRoot) {
+        self.adj = None;
+        match root {
+            PtrRoot::ConstGlobal => {}
+            PtrRoot::SharedGlobal => {
+                self.dead_tail = None;
+                match &mut self.rar {
+                    RarState::AfterAnchor { saw_lds_load, .. }
+                    | RarState::AfterMid { saw_lds_load, .. } => *saw_lds_load = true,
+                    RarState::TailBeforeRet { .. } | RarState::None => {}
+                }
+            }
+            PtrRoot::Unknown => self.reset(),
+        }
+    }
+
+    fn on_readonly_srv_read(&mut self) {
+        self.adj = None;
+        self.rar = match self.rar {
+            RarState::AfterAnchor { anchor_mode, saw_lds_load } => {
+                RarState::AfterAnchor { anchor_mode, saw_lds_load }
+            }
+            RarState::AfterMid { anchor_mode, mid_mode, mid_pos, saw_lds_load }
+                if mid_mode & (2 | 4) == 0 =>
+            {
+                RarState::AfterMid { anchor_mode, mid_mode, mid_pos, saw_lds_load }
+            }
+            RarState::TailBeforeRet { mid_pos } => RarState::TailBeforeRet { mid_pos },
+            _ => RarState::None,
+        };
+    }
+
+    fn on_lanes(&mut self) {
+        self.adj = None;
+        self.rar = match self.rar {
+            RarState::AfterAnchor { anchor_mode, saw_lds_load } => {
+                RarState::AfterAnchor { anchor_mode, saw_lds_load }
+            }
+            RarState::AfterMid { anchor_mode, mid_mode, mid_pos, saw_lds_load }
+                if Self::is_group_tgsm_only(mid_mode) =>
+            {
+                RarState::AfterMid { anchor_mode, mid_mode, mid_pos, saw_lds_load }
+            }
+            RarState::TailBeforeRet { mid_pos } => RarState::TailBeforeRet { mid_pos },
+            _ => RarState::None,
+        };
+    }
+
+    fn on_non_lds_sink_store(&mut self) {
+        self.adj = None;
+        self.rar = match self.rar {
+            RarState::AfterMid { mid_mode, mid_pos, saw_lds_load: true, .. }
+                if Self::is_group_tgsm_only(mid_mode) =>
+            {
+                RarState::TailBeforeRet { mid_pos }
+            }
+            RarState::TailBeforeRet { mid_pos } => RarState::TailBeforeRet { mid_pos },
+            _ => RarState::None,
+        };
+    }
+}
+
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | BARRIERS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
                 let mut changed = self.merge(passes);
                 if passes & FOLD != 0 {
+                    changed |= self.split_i64_pair_eq();
                     changed |= self.prune();
                 }
                 if !changed {
@@ -479,6 +606,133 @@ impl Module {
         if passes & DEAD != 0 {
             self.drop_dead();
         }
+    }
+
+    /// Splits 64-bit equality/inequality comparisons over packed 32-bit pairs
+    /// `icmp eq/ne i64 ((zext hi1 << 32) | zext lo1), ((zext hi2 << 32) | zext lo2)`
+    /// (including `zext`-only halves, `shl 32`-only halves, carry-free `add`,
+    /// and 64-bit constants) into native 32-bit comparisons combined by `and`/`or`:
+    /// - `eq`: `(lo1 == lo2) & (hi1 == hi2)`
+    /// - `ne`: `(lo1 != lo2) | (hi1 != hi2)`
+    ///
+    /// Eliminates synthetic 64-bit pair packing (`zext` + `shl 32` + `or` +
+    /// `icmp i64`) while leaving true 64-bit arithmetic and relational
+    /// comparisons untouched.
+    fn split_i64_pair_eq(&mut self) -> bool {
+        if self.blocks.is_empty() || self.insts.is_empty() {
+            return false;
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Half32 {
+            Val(V),
+            Const(u32),
+        }
+
+        let zext_i32 = |m: &Module, v: V| -> Option<V> {
+            let V::Inst(id) = v else { return None };
+            match m.insts[id as usize].op {
+                Op::Cast(Cast::ZExt, src) if m.int_bits(m.type_of(src)) == Some(32) => Some(src),
+                _ => None,
+            }
+        };
+        let shl32_zext_i32 = |m: &Module, v: V| -> Option<V> {
+            let V::Inst(id) = v else { return None };
+            match m.insts[id as usize].op {
+                Op::Bin(Bin::Shl, base, sh) if m.int_k(sh) == Some((64, 32)) => zext_i32(m, base),
+                _ => None,
+            }
+        };
+        let unpack = |m: &Module, v: V| -> Option<(Half32, Half32)> {
+            if let Some((64, k)) = m.int_k(v) {
+                return Some((Half32::Const(k as u32), Half32::Const((k >> 32) as u32)));
+            }
+            if let Some(lo) = zext_i32(m, v) {
+                return Some((Half32::Val(lo), Half32::Const(0)));
+            }
+            if let Some(hi) = shl32_zext_i32(m, v) {
+                return Some((Half32::Const(0), Half32::Val(hi)));
+            }
+            let V::Inst(id) = v else { return None };
+            let Op::Bin(Bin::Or | Bin::Add, x, y) = m.insts[id as usize].op else {
+                return None;
+            };
+            let match_ordered = |a: V, b: V| -> Option<(Half32, Half32)> {
+                if let (Some(lo), Some(hi)) = (zext_i32(m, a), shl32_zext_i32(m, b)) {
+                    return Some((Half32::Val(lo), Half32::Val(hi)));
+                }
+                if let (Some(hi), Some((64, k))) = (shl32_zext_i32(m, a), m.int_k(b))
+                    && (k >> 32) == 0
+                {
+                    return Some((Half32::Const(k as u32), Half32::Val(hi)));
+                }
+                if let (Some(lo), Some((64, k))) = (zext_i32(m, a), m.int_k(b))
+                    && (k & 0xffff_ffff) == 0
+                {
+                    return Some((Half32::Val(lo), Half32::Const((k >> 32) as u32)));
+                }
+                None
+            };
+            match_ordered(x, y).or_else(|| match_ordered(y, x))
+        };
+
+        let reached = self.reached();
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            if !reached[b] {
+                continue;
+            }
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut new_body = Vec::with_capacity(body.len());
+            for inst_id in body {
+                if let Op::Cmp(p @ (pred::EQ | pred::NE), a, b_val) = self.insts[inst_id as usize].op
+                    && self.int_bits(self.type_of(a)) == Some(64)
+                    && let (Some((lo1, hi1)), Some((lo2, hi2))) = (unpack(self, a), unpack(self, b_val))
+                {
+                    let to_v = |m: &mut Module, h: Half32| match h {
+                        Half32::Val(v) => v,
+                        Half32::Const(k) => m.i32(k),
+                    };
+                    if hi1 == hi2 {
+                        let l1 = to_v(self, lo1);
+                        let l2 = to_v(self, lo2);
+                        self.insts[inst_id as usize].op = Op::Cmp(p, l1, l2);
+                        new_body.push(inst_id);
+                    } else if lo1 == lo2 {
+                        let h1 = to_v(self, hi1);
+                        let h2 = to_v(self, hi2);
+                        self.insts[inst_id as usize].op = Op::Cmp(p, h1, h2);
+                        new_body.push(inst_id);
+                    } else {
+                        let i1t = self.insts[inst_id as usize].ty;
+                        let l1 = to_v(self, lo1);
+                        let l2 = to_v(self, lo2);
+                        let h1 = to_v(self, hi1);
+                        let h2 = to_v(self, hi2);
+                        let cmp_lo_id = self.insts.len() as u32;
+                        self.insts.push(Inst {
+                            ty: i1t,
+                            op: Op::Cmp(p, l1, l2),
+                        });
+                        let cmp_hi_id = self.insts.len() as u32;
+                        self.insts.push(Inst {
+                            ty: i1t,
+                            op: Op::Cmp(p, h1, h2),
+                        });
+                        let comb = if p == pred::EQ { Bin::And } else { Bin::Or };
+                        self.insts[inst_id as usize].op =
+                            Op::Bin(comb, V::Inst(cmp_lo_id), V::Inst(cmp_hi_id));
+                        new_body.push(cmp_lo_id);
+                        new_body.push(cmp_hi_id);
+                        new_body.push(inst_id);
+                    }
+                    changed = true;
+                } else {
+                    new_body.push(inst_id);
+                }
+            }
+            self.blocks[b].body = new_body;
+        }
+        changed
     }
 
     /// Per function: what a call of it does.
@@ -988,7 +1242,101 @@ impl Module {
         kinds
     }
 
-    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
+    /// Traces a pointer operand through `Op::Gep` chains (bounded depth) to
+    /// identify its underlying global address space.
+    fn ptr_root(&self, mut ptr: V) -> PtrRoot {
+        for _ in 0..16 {
+            match ptr {
+                V::Inst(g) => match &self.insts[g as usize].op {
+                    Op::Gep(_, base, _) => ptr = *base,
+                    _ => return PtrRoot::Unknown,
+                },
+                V::Global(g) => {
+                    let global = &self.globals[g as usize];
+                    if global.init.is_some() {
+                        return PtrRoot::ConstGlobal;
+                    }
+                    if global.space == 3 {
+                        return PtrRoot::SharedGlobal;
+                    }
+                    return PtrRoot::Unknown;
+                }
+                _ => return PtrRoot::Unknown,
+            }
+        }
+        PtrRoot::Unknown
+    }
+
+    /// Constant `mode` argument of a `dx.op.barrier(80, mode)` call.
+    fn barrier_mode(&self, f: u32, args: &[V]) -> Option<u64> {
+        if self.funcs[f as usize].name != "dx.op.barrier" {
+            return None;
+        }
+        if args.first().and_then(|&op| self.int_k(op)).map(|k| k.1) != Some(80) {
+            return None;
+        }
+        args.get(1).and_then(|&m| self.int_k(m)).map(|k| k.1)
+    }
+
+    /// Whether a `dx.op.*` read call is proven to target a read-only SRV (never a UAV).
+    fn is_readonly_srv_read(
+        &self,
+        i: u32,
+        f: u32,
+        args: &[V],
+        every_buf_ro: bool,
+        ff: &FixedFuncs,
+    ) -> bool {
+        if self.fixed_read(i, every_buf_ro, ff) {
+            return true;
+        }
+        let name = self.funcs[f as usize].name.as_str();
+        let name = name.strip_prefix("dx.op.").unwrap_or(name);
+        let is_srv_op = name.starts_with("sample")
+            || name.starts_with("textureGather")
+            || name.starts_with("textureLoad")
+            || name.starts_with("bufferLoad")
+            || name.starts_with("rawBufferLoad");
+        if !is_srv_op {
+            return false;
+        }
+        // Check handle annotation: bit 0x1000 marks a UAV; absent means SRV.
+        let Some(&V::Inst(ann)) = args.get(1) else {
+            return false;
+        };
+        let Op::Call(af, aargs) = &self.insts[ann as usize].op else {
+            return false;
+        };
+        if self.funcs[*af as usize].name != "dx.op.annotateHandle" {
+            return false;
+        }
+        let Some(&V::Const(props)) = aargs.get(2) else {
+            return false;
+        };
+        let Const::Aggregate(fields) = &self.consts[props as usize].1 else {
+            return false;
+        };
+        match fields.first().map(|&idx| &self.consts[idx as usize].1) {
+            Some(Const::Int(kind)) => (*kind & 0x1000) == 0,
+            _ => false,
+        }
+    }
+
+    /// Whether a `dx.op.*` call is a non-atomic, non-LDS sink store (stage outputs or
+    /// buffer/texture stores) that does not read LDS and is unaffected by a TGSM-only barrier.
+    fn is_non_lds_sink_store(&self, f: u32) -> bool {
+        let name = self.funcs[f as usize].name.as_str();
+        let name = name.strip_prefix("dx.op.").unwrap_or(name);
+        name.starts_with("storeOutput")
+            || name.starts_with("storeVertexOutput")
+            || name.starts_with("storePrimitiveOutput")
+            || name == "emitIndices"
+            || name.starts_with("bufferStore")
+            || name.starts_with("rawBufferStore")
+            || name.starts_with("textureStore")
+    }
+
+    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`], [`FIXED`] and [`BARRIERS`]: one walk over the
     /// dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32) -> bool {
         if self.blocks.is_empty() {
@@ -1013,7 +1361,8 @@ impl Module {
         let mut alt_joins: FxHashMap<(u32, u8), u32> = FxHashMap::default();
         let effects = self.effects();
         let tree = self.dominator_tree();
-        let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
+        let fixed_ctx =
+            (passes & (FIXED | BARRIERS) != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -1159,6 +1508,8 @@ impl Module {
             }
             let body = std::mem::take(&mut self.blocks[b].body);
             let mut kept = Vec::with_capacity(body.len());
+            let mut barriers = BarrierState::default();
+            let mut dropped_kept = false;
             for i in body {
                 map_operands(&mut self.insts[i as usize].op, |v| {
                     let v = resolve(&repl, v);
@@ -1187,9 +1538,10 @@ impl Module {
                 let class = self.class(&effects, i);
                 let unchanging = match class {
                     Effect::Pure => passes & REUSE != 0,
-                    Effect::Reads => fixed
-                        .as_ref()
-                        .is_some_and(|(every, ff)| self.fixed_read(i, *every, ff)),
+                    Effect::Reads => passes & FIXED != 0
+                        && fixed_ctx
+                            .as_ref()
+                            .is_some_and(|(every, ff)| self.fixed_read(i, *every, ff)),
                     _ => false,
                 };
                 if unchanging {
@@ -1242,11 +1594,131 @@ impl Module {
                     }
                     alt_read.insert(slot, i);
                 }
+                if passes & BARRIERS != 0 {
+                    match &self.insts[i as usize].op {
+                        Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => {
+                            barriers.reset();
+                        }
+                        Op::Load(ptr) => {
+                            let root = self.ptr_root(*ptr);
+                            barriers.on_load(root);
+                        }
+                        Op::Call(f, args) => {
+                            let f = *f;
+                            if self.funcs[f as usize].name == "dx.op.barrier" {
+                                if let Some(mode) = self.barrier_mode(f, args) {
+                                    // 1. Adjacent covered barrier: drop B2 if prev covers all its bits.
+                                    if let Some(prev) = barriers.adj
+                                        && (mode & prev) == mode
+                                    {
+                                        changed = true;
+                                        continue;
+                                    }
+                                    // 2. RAR TGSM-only middle barrier bounded on the right by a covering group+TGSM barrier.
+                                    if let RarState::AfterMid {
+                                        anchor_mode,
+                                        mid_mode,
+                                        mid_pos,
+                                        saw_lds_load: true,
+                                    } = barriers.rar
+                                        && (mode & 9) == 9
+                                        && BarrierState::is_group_tgsm_only(mid_mode)
+                                        && (mid_mode & anchor_mode) == mid_mode
+                                        && (mid_mode & mode) == mid_mode
+                                    {
+                                        kept[mid_pos] = u32::MAX;
+                                        dropped_kept = true;
+                                        changed = true;
+                                    }
+                                    let pos = kept.len();
+                                    barriers.adj = Some(mode);
+                                    barriers.dead_tail =
+                                        BarrierState::is_group_tgsm_only(mode).then_some(pos);
+                                    barriers.rar = if (mode & 9) == 9 {
+                                        match barriers.rar {
+                                            RarState::AfterAnchor {
+                                                anchor_mode,
+                                                saw_lds_load: true,
+                                            } if BarrierState::is_group_tgsm_only(mode)
+                                                && (mode & anchor_mode) == mode =>
+                                            {
+                                                RarState::AfterMid {
+                                                    anchor_mode,
+                                                    mid_mode: mode,
+                                                    mid_pos: pos,
+                                                    saw_lds_load: false,
+                                                }
+                                            }
+                                            _ => RarState::AfterAnchor {
+                                                anchor_mode: mode,
+                                                saw_lds_load: false,
+                                            },
+                                        }
+                                    } else {
+                                        RarState::None
+                                    };
+                                } else {
+                                    barriers.reset();
+                                }
+                            } else {
+                                match class {
+                                    Effect::Pure => {}
+                                    Effect::Reads => {
+                                        if fixed_ctx.as_ref().is_some_and(|(every, ff)| {
+                                            self.is_readonly_srv_read(i, f, args, *every, ff)
+                                        }) {
+                                            barriers.on_readonly_srv_read();
+                                        } else {
+                                            barriers.reset();
+                                        }
+                                    }
+                                    Effect::Lanes => barriers.on_lanes(),
+                                    Effect::Writes => {
+                                        if self.is_non_lds_sink_store(f) {
+                                            barriers.on_non_lds_sink_store();
+                                        } else {
+                                            barriers.reset();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 if class == Effect::Writes {
                     read.clear();
                     alt_read.clear();
                 }
                 kept.push(i);
+            }
+            if passes & BARRIERS != 0 && matches!(self.blocks[b].term, Some(Term::Ret)) {
+                if let RarState::AfterMid {
+                    mid_mode,
+                    mid_pos,
+                    saw_lds_load: true,
+                    ..
+                } = barriers.rar
+                    && BarrierState::is_group_tgsm_only(mid_mode)
+                {
+                    kept[mid_pos] = u32::MAX;
+                    dropped_kept = true;
+                    changed = true;
+                } else if let RarState::TailBeforeRet { mid_pos } = barriers.rar {
+                    kept[mid_pos] = u32::MAX;
+                    dropped_kept = true;
+                    changed = true;
+                }
+                if let Some(pos) = barriers.dead_tail
+                    && kept[pos] != u32::MAX
+                {
+                    kept[pos] = u32::MAX;
+                    dropped_kept = true;
+                    changed = true;
+                }
+            }
+            if dropped_kept {
+                kept.retain(|&x| x != u32::MAX);
             }
             self.blocks[b].body = kept;
             if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
@@ -1888,6 +2360,154 @@ mod tests {
             assert!(!m1.funcs.iter().any(|f| f.name == "dx.op.unusedHelper"));
             assert!(!m1.globals.iter().any(|g| g.name == "dead_tbl"));
         }
+    }
+
+    #[test]
+    fn split_i64_pair_eq_and_non_pair_guards() {
+        let run = |passes: u32, case: u8| -> (usize, usize, bool) {
+            let mut m = Module::default();
+            let (void, i32t, i64t) = (m.void(), m.int(32), m.int(64));
+            let in_ty = m.func_ty(i32t, vec![i32t]);
+            m.ptr(in_ty);
+            let src = m.function("dx.op.loadInput.i32", in_ty, Some(Attr::ReadNone), false);
+            let sink_ty = m.func_ty(void, vec![i32t]);
+            m.ptr(sink_ty);
+            let sink = m.function("dx.op.storeOutput.i32", sink_ty, Some(Attr::NoUnwind), false);
+            let main_ty = m.func_ty(void, vec![]);
+            m.ptr(main_ty);
+            m.function("main", main_ty, None, true);
+
+            let b = m.new_block();
+            let (k0, k1, k2, k3) = (m.i32(0), m.i32(1), m.i32(2), m.i32(3));
+            let sh32 = m.k(i64t, 64, 32);
+            let lo1 = m.call(b, src, vec![k0]);
+            let hi1 = m.call(b, src, vec![k1]);
+            let lo2 = m.call(b, src, vec![k2]);
+            let hi2 = m.call(b, src, vec![k3]);
+
+            let pack = |m: &mut Module, lo: V, hi: V, op: Bin, flip: bool| -> V {
+                let zhi = m.cast(b, Cast::ZExt, hi, i64t);
+                let shi = m.bin(b, Bin::Shl, zhi, sh32);
+                let zlo = m.cast(b, Cast::ZExt, lo, i64t);
+                if flip {
+                    m.bin(b, op, shi, zlo)
+                } else {
+                    m.bin(b, op, zlo, shi)
+                }
+            };
+
+            let cmp = match case {
+                // Positive 0: waterfall `icmp eq i64 (or (zext lo1) (shl (zext hi1) 32)), (or ...)`
+                0 => {
+                    let p1 = pack(&mut m, lo1, hi1, Bin::Or, false);
+                    let p2 = pack(&mut m, lo2, hi2, Bin::Or, true);
+                    m.cmp(b, pred::EQ, p1, p2)
+                }
+                // Positive 1: `icmp ne i64 (add ...)`, 64-bit constant
+                1 => {
+                    let p1 = pack(&mut m, lo1, hi1, Bin::Add, false);
+                    let k64 = m.k(i64t, 64, 0x1234_5678_9abc_def0u64);
+                    m.cmp(b, pred::NE, p1, k64)
+                }
+                // Positive 2: `icmp eq i64 (zext lo1), (zext lo2)` (matching high=0 -> 1 i32 cmp)
+                2 => {
+                    let z1 = m.cast(b, Cast::ZExt, lo1, i64t);
+                    let z2 = m.cast(b, Cast::ZExt, lo2, i64t);
+                    m.cmp(b, pred::EQ, z1, z2)
+                }
+                // Positive 3: `icmp ne i64 (shl (zext hi1) 32), (shl (zext hi2) 32)` (matching low=0 -> 1 i32 cmp)
+                3 => {
+                    let z1 = m.cast(b, Cast::ZExt, hi1, i64t);
+                    let s1 = m.bin(b, Bin::Shl, z1, sh32);
+                    let z2 = m.cast(b, Cast::ZExt, hi2, i64t);
+                    let s2 = m.bin(b, Bin::Shl, z2, sh32);
+                    m.cmp(b, pred::NE, s1, s2)
+                }
+                // Positive 4: half-constant packs `(shl (zext hi1) 32) | k_lo` vs `(zext lo2) + k_hi`
+                4 => {
+                    let zhi = m.cast(b, Cast::ZExt, hi1, i64t);
+                    let shi = m.bin(b, Bin::Shl, zhi, sh32);
+                    let klo = m.k(i64t, 64, 0x0000_0000_0000_0042u64);
+                    let p1 = m.bin(b, Bin::Or, shi, klo);
+                    let zlo = m.cast(b, Cast::ZExt, lo2, i64t);
+                    let khi = m.k(i64t, 64, 0xabcd_0000_0000_0000u64);
+                    let p2 = m.bin(b, Bin::Add, zlo, khi);
+                    m.cmp(b, pred::EQ, p1, p2)
+                }
+                // Negative 5: relational `icmp ult i64` -> MUST keep i64
+                5 => {
+                    let p1 = pack(&mut m, lo1, hi1, Bin::Or, false);
+                    let p2 = pack(&mut m, lo2, hi2, Bin::Or, false);
+                    m.cmp(b, pred::IULT, p1, p2)
+                }
+                // Negative 6: true 64-bit `mul i64` -> MUST keep i64
+                6 => {
+                    let z1 = m.cast(b, Cast::ZExt, lo1, i64t);
+                    let z2 = m.cast(b, Cast::ZExt, hi1, i64t);
+                    let prod = m.bin(b, Bin::Mul, z1, z2);
+                    let p2 = pack(&mut m, lo2, hi2, Bin::Or, false);
+                    m.cmp(b, pred::EQ, prod, p2)
+                }
+                // Negative 7: overlapping-bit `add (zext lo1), k_with_low_bits` can carry into bit 32 -> MUST keep i64
+                7 => {
+                    let zlo = m.cast(b, Cast::ZExt, lo1, i64t);
+                    let k_overlap = m.k(i64t, 64, 0x0000_0001_0000_0001u64);
+                    let sum = m.bin(b, Bin::Add, zlo, k_overlap);
+                    let p2 = pack(&mut m, lo2, hi2, Bin::Or, false);
+                    m.cmp(b, pred::EQ, sum, p2)
+                }
+                // Negative 8: sign-extended `sext i32 -> i64` (high 32 bits depend on sign bit) -> MUST keep i64
+                8 => {
+                    let s1 = m.cast(b, Cast::SExt, lo1, i64t);
+                    let z2 = m.cast(b, Cast::ZExt, lo2, i64t);
+                    m.cmp(b, pred::EQ, s1, z2)
+                }
+                // Negative 9: non-32 shift `(shl (zext hi1) 31)` -> MUST keep i64
+                _ => {
+                    let sh31 = m.k(i64t, 64, 31);
+                    let zhi = m.cast(b, Cast::ZExt, hi1, i64t);
+                    let shi = m.bin(b, Bin::Shl, zhi, sh31);
+                    let zlo = m.cast(b, Cast::ZExt, lo1, i64t);
+                    let p1 = m.bin(b, Bin::Or, zlo, shi);
+                    let p2 = pack(&mut m, lo2, hi2, Bin::Or, false);
+                    m.cmp(b, pred::EQ, p1, p2)
+                }
+            };
+            let out = m.select(b, cmp, k1, k0);
+            m.call(b, sink, vec![out]);
+            m.terminate(b, Term::Ret);
+            m.optimise(passes);
+
+            let i64_insts = m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&id| {
+                    let inst = &m.insts[id as usize];
+                    m.int_bits(inst.ty) == Some(64)
+                        || matches!(inst.op, Op::Cmp(_, a, _) if m.int_bits(m.type_of(a)) == Some(64))
+                })
+                .count();
+            let i32_cmps = m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&id| {
+                    matches!(m.insts[id as usize].op, Op::Cmp(_, a, _) if m.int_bits(m.type_of(a)) == Some(32))
+                })
+                .count();
+            (i64_insts, i32_cmps, m.usage().int64)
+        };
+
+        assert_eq!(run(FOLD | DEAD, 0), (0, 2, false), "packed i64 eq must split into 2 i32 cmps + 0 i64 ops");
+        assert_eq!(run(FOLD | DEAD, 1), (0, 2, false), "packed i64 ne const must split into 2 i32 cmps + 0 i64 ops");
+        assert_eq!(run(FOLD | DEAD, 2), (0, 1, false), "zext-only i64 eq must collapse to 1 i32 cmp + 0 i64 ops");
+        assert_eq!(run(FOLD | DEAD, 3), (0, 1, false), "shl32-only i64 ne must collapse to 1 i32 cmp + 0 i64 ops");
+        assert_eq!(run(FOLD | DEAD, 4), (0, 2, false), "half-constant packed eq must split into 2 i32 cmps + 0 i64 ops");
+        assert!(run(FOLD | DEAD, 5).0 > 0, "relational icmp ult i64 must stay i64");
+        assert!(run(FOLD | DEAD, 6).0 > 0, "true i64 mul comparison must stay i64");
+        assert!(run(FOLD | DEAD, 7).0 > 0, "carry-capable add must stay i64");
+        assert!(run(FOLD | DEAD, 8).0 > 0, "sext i32 -> i64 must stay i64");
+        assert!(run(FOLD | DEAD, 9).0 > 0, "non-32 shift must stay i64");
+        assert!(run(DEAD, 0).0 > 0, "optimise without FOLD must leave i64 eq untouched");
     }
 
     #[test]
