@@ -64,9 +64,9 @@ LARP_CACHE_DIR = pathlib.Path.home() / ".cache" / "larp"
 SETTINGS_INI = LARP_DATA_DIR / "data" / "7952987A" / "settings.ini"
 PLAY_LOG = LARP_DATA_DIR / "play.log"
 
-V131_RELEASE_BASE = "https://github.com/larpcity/larp/releases/download/v1.3.1-linux-rc.2"
-V131_FULL_ZIP = "larp-v1.3.1-linux-rc.2-linux-FULL.zip"
-V131_FULL_ZIP_SHA256 = "81c3950bb057ed3c5e341dad45c020278d789f2052bde8194bf0cad1f39df350"
+V131_RELEASE_BASE = "https://github.com/larpcity/larp/releases/download/v1.3.1-linux-rc.3"
+V131_FULL_ZIP = "larp-v1.3.1-linux-rc.3-linux-FULL.zip"
+V131_FULL_ZIP_SHA256 = "708469254aa466d49b430da19adcc6dede839c57970750e6b39f2d655288c999"
 
 V130_RELEASE_BASE = "https://github.com/larpcity/larp/releases/download/v1.3.0"
 V130_FULL_ZIP = "larp-v1.3.0-linux-linux-FULL.zip"
@@ -82,7 +82,7 @@ AB_RUNS_CANDIDATES = [
 ]
 
 RUNTIME_PROFILES: list[tuple[str, str, str]] = [
-    ("v131", "v1.3.1-rc.2 — Resmî Temiz (Önerilen)", "Saf resmî v1.3.1-linux-rc.2 (#432 gölge, #2811 NVIDIA titreme, #3586 RT, #4650 FPS çökme, FOV/Vignette/Weather)"),
+    ("v131", "v1.3.1-rc.3 — Resmî Temiz (Önerilen)", "Saf resmî v1.3.1-linux-rc.3 (#432 gölge, #2811 NVIDIA titreme, #3586 RT, #4650 FPS çökme, #4585 crash fix, FOV/Vignette/Weather)"),
     ("v130", "v1.3.0 — Build v10 — Özel GPU RT + Stutter/VRAM", "Resmî v1.3.0 + GPU Fast-Path + #3765 RT Skip-Procedural + CPU/VRAM/Stutter paketi (Cache: NONE)"),
     ("rc2", "v1.2.6-rc.2 — Build v3 (Eski Yedek)", "Tek tıkla eski kararlı sürüme dönüş (Fast-Path otomatik kapalı)"),
     ("custom", "Özel Runtime Klasörü", "Ayarlar sekmesinden belirlenen klasör"),
@@ -1817,7 +1817,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         if has_bin:
             mb = exe.stat().st_size / (1024 * 1024)
             prof_tag = (
-                "v1.3.1-rc.2 Resmî Temiz" if prof == "v131" else (
+                "v1.3.1-rc.3 Resmî Temiz" if prof == "v131" else (
                     "v1.3.0 Build v10" if prof == "v130" else (
                         "v1.2.6-rc.2 Build v3 Yedek" if prof == "rc2" else rt.name
                     )

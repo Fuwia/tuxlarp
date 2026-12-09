@@ -40,7 +40,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "tooltip_language": "Change interface language",
         "lang_switched": "Language switched to {name}",
         # Hero / Play tab
-        "hero_badge_v131": "v1.3.1-rc.2 • Official Clean (Recommended)",
+        "hero_badge_v131": "v1.3.1-rc.3 • Official Clean (Recommended)",
         "hero_badge_v130": "Build v10 • v1.3.0 • GPU RT + Fast-Path",
         "hero_badge_rc2": "Old Backup • v1.2.6-rc.2 • Build v3",
         "hero_badge_custom": "Custom Runtime Folder",
@@ -69,7 +69,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "row_log_expander": "Operation & Analysis Output",
         "row_log_sub": "Shows setup progress, launch logs, and analyze-run.py results",
         # Runtime & DLSS labels
-        "rt_v131_title": "v1.3.1-rc.2 — Official Clean (Recommended)",
+        "rt_v131_title": "v1.3.1-rc.3 — Official Clean (Recommended)",
         "rt_v130_title": "v1.3.0 — Build v10 — Custom GPU RT + Stutter/VRAM",
         "rt_rc2_title": "v1.2.6-rc.2 — Build v3 (Old Backup)",
         "rt_custom_title": "Custom Runtime Folder",
@@ -206,7 +206,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "tooltip_language": "Arayüz dilini değiştir",
         "lang_switched": "Dil değiştirildi: {name}",
         # Hero / Play tab
-        "hero_badge_v131": "v1.3.1-rc.2 • Resmî Temiz (Önerilen)",
+        "hero_badge_v131": "v1.3.1-rc.3 • Resmî Temiz (Önerilen)",
         "hero_badge_v130": "Build v10 • v1.3.0 • GPU RT + Fast-Path",
         "hero_badge_rc2": "Eski Yedek • v1.2.6-rc.2 • Build v3",
         "hero_badge_custom": "Özel Runtime Klasörü",
@@ -235,7 +235,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "row_log_expander": "İşlem ve Analiz Çıktısı",
         "row_log_sub": "Kurulum adımları, başlatma çıktısı ve analyze-run.py sonuçları",
         # Runtime & DLSS labels
-        "rt_v131_title": "v1.3.1-rc.2 — Resmî Temiz (Önerilen)",
+        "rt_v131_title": "v1.3.1-rc.3 — Resmî Temiz (Önerilen)",
         "rt_v130_title": "v1.3.0 — Build v10 — Özel GPU RT + Stutter/VRAM",
         "rt_rc2_title": "v1.2.6-rc.2 — Build v3 (Eski Yedek)",
         "rt_custom_title": "Özel Runtime Klasörü",
