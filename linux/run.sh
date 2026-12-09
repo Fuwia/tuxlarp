@@ -224,13 +224,17 @@ case "$GPU_VENDOR" in
 
     if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll" ]]; then
       export LARP_DLSS_PATH="${LARP_DLSS_PATH:-$(larp_to_wine_path "$LARP_LINUX_DLSS_DIR")}"
-      export LARP_UPSCALER="${LARP_UPSCALER:-dlss}"
-      export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-balanced}"
-      export LARP_REFLEX="${LARP_REFLEX:-boost}"
+      if [[ "${LARP_RESPECT_INI:-0}" != "1" ]]; then
+        export LARP_UPSCALER="${LARP_UPSCALER:-dlss}"
+        export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-balanced}"
+        export LARP_REFLEX="${LARP_REFLEX:-boost}"
+      fi
       dlss_symlinks+=("$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll")
       if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlssg.dll" ]]; then
-        export LARP_FRAME_GENERATION="${LARP_FRAME_GENERATION:-2x}"
-        export LARP_FRAME_GENERATOR="${LARP_FRAME_GENERATOR:-dlss}"
+        if [[ "${LARP_RESPECT_INI:-0}" != "1" ]]; then
+          export LARP_FRAME_GENERATION="${LARP_FRAME_GENERATION:-2x}"
+          export LARP_FRAME_GENERATOR="${LARP_FRAME_GENERATOR:-dlss}"
+        fi
         dlss_symlinks+=("$LARP_LINUX_DLSS_DIR/nvngx_dlssg.dll")
       fi
       if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlssd.dll" ]]; then

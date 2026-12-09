@@ -297,6 +297,27 @@ impl Places {
     }
 }
 
+/// Lock-free fast path for [`places`]: `order.every_run` is an immutable,
+/// duplicate-free prefix of `made.samplers`, so when every static sampler in
+/// `stages` is already in `order.every_run`, the encoded bytes match
+/// [`name_places`] identically without locking `order.made` or allocating
+/// intermediate stage vectors.
+fn places_from_every_run(every_run: &[Words], stages: &[&[StaticSampler]]) -> Option<Places> {
+    if every_run.is_empty() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    for stage in stages.iter().filter(|s| !s.is_empty()) {
+        bytes.extend(b"sampler places");
+        for s in *stage {
+            let w = words(s);
+            let place = every_run.iter().position(|m| *m == w)?;
+            bytes.extend((place as u32).to_le_bytes());
+        }
+    }
+    Some(Places(bytes))
+}
+
 /// The places of the samplers of a pipeline's stages (`stages`, each stage's
 /// in its root signature's order). Empty where the order does not matter.
 /// For a sampler not in this run's order the place is this run's own, and
@@ -306,6 +327,9 @@ pub(crate) fn places(device: &ID3D12Device, stages: &[&[StaticSampler]]) -> Plac
     let Some(order) = ORDER.get().filter(|_| stages.iter().any(|s| !s.is_empty())) else {
         return Places(Vec::new());
     };
+    if let Some(fast) = places_from_every_run(&order.every_run, stages) {
+        return fast;
+    }
     let stages: Vec<Vec<Words>> = stages
         .iter()
         .map(|s| s.iter().map(words).collect())
