@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
-"""Tuxlarp — GTK4 + Libadwaita launcher & auto-setup for LARP (RTX 3060 Linux).
+"""Tuxlarp v2 — Native 3-Tab GTK4 + Libadwaita launcher, tweaker & A/B analyzer for LARP (RTX 3060 Linux).
 
-Features:
-- Launch GTA VI (Series S via LARP) in DLSS Quality (1280x720), Balanced (1120x624),
-  or Performance (960x544) with LARP_RESPECT_INI=1 so settings.ini & F10 stay unlocked
-  while avoiding live #3064 mid-game resets.
-- Runtime Version Switcher: 1-click toggle between v1.3.0-rc.1 Build v5 (new) and
-  v1.2.6-rc.2 Build v3 (old backup), or any custom runtime folder.
-- Opt-in NVIDIA Ampere GPU Fast-Path toggle (LARP_HOST_FLOAT=1 + LARP_SHADER_NATIVE16=1)
-  using v1.3.0's isolated scoped cache (~7.5 GB separate cache; default cache stays intact).
-- One-click Auto-Setup: downloads & SHA-256-verifies official LARP v1.3.0-linux-rc.1
-  FULL runtime assets (DLSS / Streamline / MFG DLLs + linux/run.sh), atomically overlays
-  locally compiled Build v5 larp.exe + shader-replace DXILs + fixed linux/run.sh, and
-  applies the verified RTX 3060 settings.ini profile (with automatic backup + restore).
-- Live hardware/runtime health checks (ReBAR BAR1, GE-Proton11-17+, DLLs, settings.ini),
-  one-click 16 GB RAM/zram/NVMe tuning via pkexec, and post-session analyze-run.py summary.
+Tabs (Adw.ViewSwitcher + Adw.ViewStack):
+1. Başlat:
+   - Runtime Sürümü switcher: v1.3.0-rc.1 Build v6 (new) <-> v1.2.6-rc.2 Build v3 (old backup) <-> custom.
+   - DLSS Mode picker (Quality 1280x720 / Balanced 1120x624 / Performance 960x544) with LARP_RESPECT_INI=1
+     so settings.ini & F10 stay 100% unlocked (avoiding live #3064 mid-game resets).
+   - One-click Auto-Setup (SHA-256 verified v1.3.0-linux-rc.1 FULL zip + atomic Build v6 overlay).
+   - Live hardware/runtime health checks & expandable output/analysis log.
+2. Ayarlar:
+   - In-App settings.ini Quick Tweaks (live read, auto-backup to settings.ini.bak-before-quality,
+     comments/LF & F10 preserved, automatically disabled while game is running):
+     Frame Generation, NVIDIA Reflex, Upscaler Sharpening (NIS), Texture Level Bias, Motion Blur,
+     plus Apply Profile & Restore Backup.
+   - Hardware & Runtime Switches (MFG Unlocker, Ampere Shader Opt, NVIDIA Ampere GPU Fast-Path
+     HOST_FLOAT + NATIVE16, 16 GB RAM Guard, CPU Prep Telemetry), Paths, 16 GB Kernel Tune & Desktop Shortcut.
+3. Ölçüm & Önbellek:
+   - A/B Benchmark Comparison: compares two logs from work/ab-runs/*.log + ~/.local/share/larp/play.log
+     via analyze-run.py --json in a background thread with pure-gameplay delta table & green/red indicators.
+   - Safe Cache Inspector (100% READ-ONLY): background-thread disk scan of ~/.cache/larp/ (pipelines/ +
+     per-blobs-* breakdown, gl-shader-cache/, shaders/, dstorage/, images/) + Open Folder (ZERO delete buttons).
 """
 
 from __future__ import annotations
@@ -48,6 +53,7 @@ CONFIG_DIR = pathlib.Path.home() / ".config" / "tuxlarp"
 CONFIG_PATH = CONFIG_DIR / "config.json"
 DEFAULT_RUNTIME_DIR = pathlib.Path.home() / ".local" / "share" / "tuxlarp" / "runtime"
 LARP_DATA_DIR = pathlib.Path.home() / ".local" / "share" / "larp"
+LARP_CACHE_DIR = pathlib.Path.home() / ".cache" / "larp"
 SETTINGS_INI = LARP_DATA_DIR / "data" / "7952987A" / "settings.ini"
 PLAY_LOG = LARP_DATA_DIR / "play.log"
 
@@ -58,11 +64,15 @@ V130_SHA256_TXT = "sha256.txt"
 
 V130_RUNTIME_CANDIDATE = REPO_ROOT.parent / "v130-3060linux-runtime"
 RC2_RUNTIME_CANDIDATE = REPO_ROOT.parent / "rc2-3060linux-runtime"
+AB_RUNS_CANDIDATES = [
+    REPO_ROOT.parent / "ab-runs",
+    REPO_ROOT / "work" / "ab-runs",
+]
 
 RUNTIME_PROFILES: list[tuple[str, str, str]] = [
-    ("v130", "v1.3.0-rc.1 — Build v5 (Yeni)", "Önerilen (10 yeni PR, Native FP, F10 düzeltmesi)"),
+    ("v130", "v1.3.0-rc.1 — Build v6 (Yeni)", "Cache: NONE 8-PR paketi, Native FP, F10 düzeltmesi"),
     ("rc2", "v1.2.6-rc.2 — Build v3 (Eski Yedek)", "Tek tıkla eski kararlı sürüme dönüş"),
-    ("custom", "Özel Runtime Klasörü", "Aşağıdaki klasör seçiciden belirlenen yol"),
+    ("custom", "Özel Runtime Klasörü", "Ayarlar sekmesinden belirlenen klasör"),
 ]
 
 DLSS_MODES: list[tuple[str, str, str]] = [
@@ -71,7 +81,41 @@ DLSS_MODES: list[tuple[str, str, str]] = [
     ("performance", "DLSS Performance — 960×544 → 1080p", "En yüksek temel FPS"),
 ]
 
-# Updated replacement shaders from Build v2 + v3/v4/v5 (34 total)
+# In-app settings.ini quick tweaks: (key, title, subtitle, [(value, label), ...])
+QUICK_TWEAK_SPECS: list[tuple[str, str, str, list[tuple[str, str]]]] = [
+    (
+        "frame_generation",
+        "Frame Generation (DLSS FG)",
+        "Streamline + MFG Unlocker kare üretimi (RTX 3060 için 2x önerilir)",
+        [("off", "Kapalı (off)"), ("2x", "2× (önerilen)"), ("3x", "3×"), ("4x", "4×")],
+    ),
+    (
+        "reflex",
+        "NVIDIA Reflex",
+        "Giriş gecikmesi ve kare zamanlaması (on önerilir)",
+        [("off", "Kapalı (off)"), ("on", "Açık (on — önerilen)"), ("boost", "Açık + Boost")],
+    ),
+    (
+        "upscaler_sharpening",
+        "Upscaler Sharpening (NIS)",
+        "Preset K üzerinde kalibresiz HDR haleleri önlemek için 'off' önerilir (-0,27 ms)",
+        [("off", "Kapalı (off — önerilen)"), ("0.1", "0.1 (hafif)"), ("0.2", "0.2"), ("0.3", "0.3")],
+    ),
+    (
+        "texture_level_bias",
+        "Texture Level Bias (Doku Netliği)",
+        "DLSS Quality/Balanced altında negatif bias dokuları ücretsiz netleştirir",
+        [("-0.5", "-0.5 (önerilen)"), ("default", "Varsayılan (default)"), ("-1", "-1.0 (ekstra keskin)")],
+    ),
+    (
+        "motion_blur",
+        "Motion Blur (Hareket Bulanıklığı)",
+        "Sürüşte keskin görüntü ve FG temizliği için 'off' önerilir",
+        [("off", "Kapalı (off — önerilen)"), ("on", "Açık (on)")],
+    ),
+]
+
+# Updated replacement shaders from Build v2 + v3/v4/v5/v6 (34 total)
 CUSTOM_DXIL_HASHES = [
     # Build v2: shadow fixes (#3121, #2941, #3096, #3958)
     "002e93a6cc2aa355", "07c93bfb77fecebb", "0e64f14fae060d04", "191ecaed66eea3b1",
@@ -93,6 +137,39 @@ def atomic_copy(src: pathlib.Path, dst: pathlib.Path) -> None:
     tmp = dst.with_name(dst.name + ".new")
     shutil.copy2(src, tmp)
     os.replace(tmp, dst)
+
+
+def fmt_bytes(n: int) -> str:
+    if n >= 1 << 30:
+        return f"{n / (1 << 30):.2f} GiB"
+    if n >= 1 << 20:
+        return f"{n / (1 << 20):.1f} MiB"
+    if n >= 1 << 10:
+        return f"{n / (1 << 10):.1f} KiB"
+    return f"{n} B"
+
+
+def dir_size_bytes(path: pathlib.Path) -> tuple[int, int]:
+    """Read-only recursive byte & file count using os.scandir (never follows symlinks)."""
+    total = 0
+    files = 0
+    stack = [path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(pathlib.Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                            files += 1
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return total, files
 
 
 def detect_game_exe() -> str:
@@ -148,7 +225,6 @@ def detect_runtime_dir() -> tuple[str, str]:
 def detect_proton_dir() -> str:
     compat = pathlib.Path.home() / ".local/share/Steam/compatibilitytools.d"
     if compat.is_dir():
-        # Prefer GE-Proton11-17+ sorted newest first
         ge_dirs = sorted(
             [d for d in compat.iterdir() if d.is_dir() and d.name.startswith("GE-Proton11-")],
             key=lambda d: d.name,
@@ -185,7 +261,6 @@ def load_config() -> dict[str, Any]:
             if isinstance(saved, dict):
                 had_profile = "runtime_profile" in saved
                 defaults.update(saved)
-                # Smooth migration from Build v3 config: default to v1.3.0 Build v5 when present
                 if not had_profile and V130_RUNTIME_CANDIDATE.is_dir():
                     defaults["runtime_profile"] = "v130"
                     defaults["runtime_dir"] = str(V130_RUNTIME_CANDIDATE)
@@ -193,7 +268,6 @@ def load_config() -> dict[str, Any]:
                     defaults["runtime_profile"] = infer_runtime_profile(str(defaults.get("runtime_dir", "")))
         except Exception:
             pass
-    # Fill empty paths with fresh auto-detection
     if not defaults.get("game_exe"):
         defaults["game_exe"] = detect_game_exe()
     if not defaults.get("runtime_dir"):
@@ -219,18 +293,19 @@ def check_rebar_mib() -> int | None:
     return None
 
 
-def read_ini_mode() -> tuple[str | None, bool]:
+def read_ini_values() -> tuple[dict[str, str], bool]:
     has_bak = SETTINGS_INI.with_name(SETTINGS_INI.name + ".bak-before-quality").is_file()
+    vals: dict[str, str] = {}
     if not SETTINGS_INI.is_file():
-        return None, has_bak
+        return vals, has_bak
     try:
         for line in SETTINGS_INI.read_text(encoding="utf-8", errors="ignore").splitlines():
-            m = re.match(r"^\s*upscaler_mode\s*=\s*(\S+)", line)
+            m = re.match(r"^\s*([A-Za-z0-9_]+)\s*=\s*(.+?)\s*$", line)
             if m:
-                return m.group(1), has_bak
+                vals[m.group(1)] = m.group(2)
     except Exception:
         pass
-    return None, has_bak
+    return vals, has_bak
 
 
 def parse_env_file(path: pathlib.Path) -> dict[str, str]:
@@ -244,6 +319,30 @@ def parse_env_file(path: pathlib.Path) -> dict[str, str]:
         k, v = line.split("=", 1)
         env[k.strip()] = v.strip().strip('"').strip("'")
     return env
+
+
+def discover_ab_logs() -> list[tuple[str, pathlib.Path]]:
+    """Collect available gameplay logs (newest first) from work/ab-runs/ and play.log."""
+    entries: list[tuple[float, str, pathlib.Path]] = []
+    seen: set[pathlib.Path] = set()
+    if PLAY_LOG.is_file() and PLAY_LOG.stat().st_size > 0:
+        rp = PLAY_LOG.resolve()
+        seen.add(rp)
+        entries.append((PLAY_LOG.stat().st_mtime + 1e9, "play.log (Aktif / Son Oturum)", PLAY_LOG))
+    for cand in AB_RUNS_CANDIDATES:
+        if not cand.is_dir():
+            continue
+        for p in cand.glob("*.log"):
+            try:
+                rp = p.resolve()
+                if rp in seen or p.stat().st_size == 0:
+                    continue
+                seen.add(rp)
+                entries.append((p.stat().st_mtime, p.name, p))
+            except OSError:
+                pass
+    entries.sort(key=lambda item: item[0], reverse=True)
+    return [(label, path) for _, label, path in entries]
 
 
 def status_icon(level: str) -> Gtk.Image:
@@ -261,43 +360,67 @@ def status_icon(level: str) -> Gtk.Image:
 class TuxlarpWindow(Adw.ApplicationWindow):
     def __init__(self, app: Adw.Application) -> None:
         super().__init__(application=app, title=APP_TITLE)
-        self.set_default_size(700, 820)
+        self.set_default_size(780, 820)
         self.cfg = load_config()
         self.game_proc: subprocess.Popen[bytes] | None = None
         self.busy_setup = False
         self._syncing_runtime_ui = False
+        self._syncing_tweaks_ui = False
+        self._ab_logs: list[tuple[str, pathlib.Path]] = []
+        self._ab_rows: list[Gtk.Widget] = []
+        self._cache_rows: list[Gtk.Widget] = []
 
-        # Root layout: ToastOverlay -> ToolbarView -> HeaderBar + PreferencesPage
+        # Root: ToastOverlay -> ToolbarView -> HeaderBar(ViewSwitcher) + ViewStack + ViewSwitcherBar
         self.toast_overlay = Adw.ToastOverlay()
         self.set_content(self.toast_overlay)
 
         toolbar = Adw.ToolbarView()
         self.toast_overlay.set_child(toolbar)
 
+        self.stack = Adw.ViewStack()
+
         header = Adw.HeaderBar()
-        title_widget = Adw.WindowTitle(title=APP_TITLE, subtitle="RTX 3060 12 GB • v1.3.0-rc.1 Build v5")
-        header.set_title_widget(title_widget)
+        self.view_switcher = Adw.ViewSwitcher(
+            stack=self.stack,
+            policy=Adw.ViewSwitcherPolicy.WIDE,
+        )
+        header.set_title_widget(self.view_switcher)
 
         refresh_btn = Gtk.Button.new_from_icon_name("view-refresh-symbolic")
-        refresh_btn.set_tooltip_text("Sistem ve DLL durumunu yenile")
-        refresh_btn.connect("clicked", lambda *_: self.refresh_health())
+        refresh_btn.set_tooltip_text("Sistem, ayar ve önbellek durumunu yenile")
+        refresh_btn.connect("clicked", lambda *_: self.refresh_all())
         header.pack_end(refresh_btn)
 
         toolbar.add_top_bar(header)
+        toolbar.set_content(self.stack)
 
+        bottom_bar = Adw.ViewSwitcherBar(stack=self.stack)
+        toolbar.add_bottom_bar(bottom_bar)
+        # Keep bottom bar hidden on normal desktop widths, shown only if window is very narrow
+        bottom_bar.set_reveal(False)
+
+        # Build all 3 native Libadwaita tabs
+        self._build_launch_tab()
+        self._build_settings_tab()
+        self._build_bench_cache_tab()
+
+        self.refresh_all()
+
+    # ── TAB 1: BAŞLAT ────────────────────────────────────────────────────────
+    def _build_launch_tab(self) -> None:
         page = Adw.PreferencesPage()
-        toolbar.set_content(page)
+        sp = self.stack.add_titled_with_icon(page, "launch", "Başlat", "media-playback-start-symbolic")
+        sp.set_needs_attention(False)
 
-        # ── 1) Quick Launch Group ────────────────────────────────────────────
         launch_group = Adw.PreferencesGroup(
-            title="Hızlı Başlatma",
+            title="Hızlı Başlatma — RTX 3060 12 GB (Build v6)",
             description="Runtime sürümünü ve DLSS modunu seçip doğrudan başlatın. LARP_RESPECT_INI=1 ile F10 menüsü kilitsizdir; oyun içi canlı DLSS değişimi yapmayın (#3064).",
         )
         page.add(launch_group)
 
         self.runtime_combo = Adw.ComboRow(
             title="Runtime Sürümü",
-            subtitle="Yeni Build v5 ile eski yedek Build v3 arasında tek tıkla geçiş",
+            subtitle="Yeni Build v6 ile eski yedek Build v3 arasında tek tıkla geçiş",
         )
         rt_strings = Gtk.StringList.new([f"{label}  ({hint})" for _, label, hint in RUNTIME_PROFILES])
         self.runtime_combo.set_model(rt_strings)
@@ -306,7 +429,10 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         self.runtime_combo.connect("notify::selected", self.on_runtime_profile_changed)
         launch_group.add(self.runtime_combo)
 
-        self.mode_combo = Adw.ComboRow(title="DLSS Çözünürlük Modu", subtitle="Başlatmadan önce settings.ini'ye otomatik işlenir")
+        self.mode_combo = Adw.ComboRow(
+            title="DLSS Çözünürlük Modu",
+            subtitle="Başlatmadan önce settings.ini'ye otomatik işlenir (F10 kilitsiz)",
+        )
         mode_strings = Gtk.StringList.new([f"{label}  ({hint})" for _, label, hint in DLSS_MODES])
         self.mode_combo.set_model(mode_strings)
         idx = next((i for i, (k, _, _) in enumerate(DLSS_MODES) if k == self.cfg.get("mode")), 0)
@@ -328,7 +454,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
 
         self.setup_btn = Gtk.Button(label="Otomatik Kur / Onar")
         self.setup_btn.add_css_class("pill")
-        self.setup_btn.set_tooltip_text("Resmî v1.3.0-linux-rc.1 DLL'lerini (DLSS/Streamline/MFG), özel Build v5 larp.exe + shader'ları ve settings.ini profilini otomatik kurar")
+        self.setup_btn.set_tooltip_text("Resmî v1.3.0-linux-rc.1 DLL'lerini, özel Build v6 larp.exe + shader'ları ve settings.ini profilini otomatik kurar")
         self.setup_btn.connect("clicked", self.on_auto_setup_clicked)
         btn_box.append(self.setup_btn)
 
@@ -339,7 +465,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
 
         launch_group.add(btn_box)
 
-        # ── 2) Live System & Runtime Health Group ────────────────────────────
+        # Live System & Runtime Health
         health_group = Adw.PreferencesGroup(title="Sistem ve Kurulum Durumu")
         page.add(health_group)
 
@@ -354,19 +480,69 @@ class TuxlarpWindow(Adw.ApplicationWindow):
             self.health_icons[row] = None
             health_group.add(row)
 
-        # ── 3) Paths Group ───────────────────────────────────────────────────
-        paths_group = Adw.PreferencesGroup(title="Dosya ve Klasör Yolları")
-        page.add(paths_group)
+        # Expandable Live Output & Telemetry Log
+        log_group = Adw.PreferencesGroup(title="Çıktı ve Oturum Analizi")
+        page.add(log_group)
 
-        self.row_game = self._make_path_row("Oyun EXE (game_scarlett_master.exe)", self.cfg["game_exe"], self.on_pick_game_exe)
-        self.row_runtime = self._make_path_row("LARP Runtime Klasörü", self.cfg["runtime_dir"], self.on_pick_runtime_dir)
-        self.row_proton_path = self._make_path_row("Proton Klasörü", self.cfg["proton_dir"], self.on_pick_proton_dir)
-        paths_group.add(self.row_game)
-        paths_group.add(self.row_runtime)
-        paths_group.add(self.row_proton_path)
+        self.log_expander = Adw.ExpanderRow(
+            title="Kurulum Günlüğü / Son Oturum İstatistikleri",
+            subtitle="Otomatik kurulum veya oyun çıkışı analiz çıktısı burada görünür",
+        )
+        self.log_expander.set_expanded(False)
 
-        # ── 4) RTX 3060 Optimizations & Tools Group ──────────────────────────
-        opt_group = Adw.PreferencesGroup(title="RTX 3060 12 GB & 16 GB RAM Ayarları")
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_min_content_height(210)
+        scrolled.set_max_content_height(340)
+        scrolled.set_margin_start(8)
+        scrolled.set_margin_end(8)
+        scrolled.set_margin_top(6)
+        scrolled.set_margin_bottom(8)
+
+        self.log_view = Gtk.TextView()
+        self.log_view.set_editable(False)
+        self.log_view.set_monospace(True)
+        self.log_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        scrolled.set_child(self.log_view)
+        self.log_expander.add_row(scrolled)
+        log_group.add(self.log_expander)
+
+    # ── TAB 2: AYARLAR ───────────────────────────────────────────────────────
+    def _build_settings_tab(self) -> None:
+        page = Adw.PreferencesPage()
+        self.stack.add_titled_with_icon(page, "settings", "Ayarlar", "emblem-system-symbolic")
+
+        # 1) In-App settings.ini Quick Tweaks
+        self.quick_tweak_group = Adw.PreferencesGroup(
+            title="Hızlı settings.ini Ayarları",
+            description="~/.local/share/larp/data/7952987A/settings.ini dosyasını yorumları ve F10 uyumluluğunu koruyarak günceller (ilk değişiklikte otomatik yedeklenir; oyun çalışırken kilitlenir).",
+        )
+        page.add(self.quick_tweak_group)
+
+        self.tweak_combos: dict[str, tuple[Adw.ComboRow, list[tuple[str, str]]]] = {}
+        for key, title, subtitle, choices in QUICK_TWEAK_SPECS:
+            combo = Adw.ComboRow(title=title, subtitle=subtitle)
+            combo.set_model(Gtk.StringList.new([lbl for _, lbl in choices]))
+            combo.connect("notify::selected", self.on_quick_tweak_changed, key)
+            self.quick_tweak_group.add(combo)
+            self.tweak_combos[key] = (combo, choices)
+
+        ini_actions_row = Adw.ActionRow(
+            title="Tam RTX 3060 Profilini Uygula / Yedekten Dön",
+            subtitle="Seçili DLSS modu + kalibresiz NIS kapalı + -0.5 texture bias + düşük etkili GPU tasarrufları",
+        )
+        ini_btn_box = Gtk.Box(spacing=6)
+        ini_btn_box.set_valign(Gtk.Align.CENTER)
+        self.apply_ini_btn = Gtk.Button(label="Profili Uygula")
+        self.apply_ini_btn.connect("clicked", self.on_apply_ini_clicked)
+        self.restore_ini_btn = Gtk.Button(label="Yedekten Geri Yükle")
+        self.restore_ini_btn.connect("clicked", self.on_restore_ini_clicked)
+        ini_btn_box.append(self.apply_ini_btn)
+        ini_btn_box.append(self.restore_ini_btn)
+        ini_actions_row.add_suffix(ini_btn_box)
+        self.quick_tweak_group.add(ini_actions_row)
+
+        # 2) RTX 3060 Hardware & Runtime Switches
+        opt_group = Adw.PreferencesGroup(title="RTX 3060 12 GB & 16 GB RAM Motor Ayarları")
         page.add(opt_group)
 
         self.sw_mfg = Adw.SwitchRow(
@@ -409,23 +585,17 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         self.sw_prof.connect("notify::active", self.on_switch_changed)
         opt_group.add(self.sw_prof)
 
-        # Settings.ini profile actions
-        ini_actions_row = Adw.ActionRow(
-            title="settings.ini Profilini Yönet",
-            subtitle="Seçili DLSS modu + kalibresiz NIS kapalı + -0.5 texture bias + düşük etkili GPU tasarrufları",
-        )
-        ini_btn_box = Gtk.Box(spacing=6)
-        ini_btn_box.set_valign(Gtk.Align.CENTER)
-        apply_ini_btn = Gtk.Button(label="Profili Uygula")
-        apply_ini_btn.connect("clicked", self.on_apply_ini_clicked)
-        restore_ini_btn = Gtk.Button(label="Yedekten Geri Yükle")
-        restore_ini_btn.connect("clicked", self.on_restore_ini_clicked)
-        ini_btn_box.append(apply_ini_btn)
-        ini_btn_box.append(restore_ini_btn)
-        ini_actions_row.add_suffix(ini_btn_box)
-        opt_group.add(ini_actions_row)
+        # 3) Paths & System Tools
+        paths_group = Adw.PreferencesGroup(title="Dosya Yolları ve Sistem Araçları")
+        page.add(paths_group)
 
-        # Linux 16 GB RAM kernel tune
+        self.row_game = self._make_path_row("Oyun EXE (game_scarlett_master.exe)", self.cfg["game_exe"], self.on_pick_game_exe)
+        self.row_runtime = self._make_path_row("LARP Runtime Klasörü", self.cfg["runtime_dir"], self.on_pick_runtime_dir)
+        self.row_proton_path = self._make_path_row("Proton Klasörü", self.cfg["proton_dir"], self.on_pick_proton_dir)
+        paths_group.add(self.row_game)
+        paths_group.add(self.row_runtime)
+        paths_group.add(self.row_proton_path)
+
         tune_row = Adw.ActionRow(
             title="16 GB RAM / zram / NVMe Çekirdek Ayarı",
             subtitle="Geçici (reboot ile sıfırlanır): swappiness=60, THP=madvise, NVMe=none (pkexec)",
@@ -434,9 +604,8 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         tune_btn.set_valign(Gtk.Align.CENTER)
         tune_btn.connect("clicked", self.on_linux_tune_clicked)
         tune_row.add_suffix(tune_btn)
-        opt_group.add(tune_row)
+        paths_group.add(tune_row)
 
-        # Desktop entry install
         desk_row = Adw.ActionRow(
             title="Uygulama Menüsü Kısayolu",
             subtitle="~/.local/share/applications/tuxlarp.desktop dosyasını kurar",
@@ -445,36 +614,74 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         desk_btn.set_valign(Gtk.Align.CENTER)
         desk_btn.connect("clicked", self.on_install_desktop_clicked)
         desk_row.add_suffix(desk_btn)
-        opt_group.add(desk_row)
+        paths_group.add(desk_row)
 
-        # ── 5) Live Output & Telemetry Log Group ─────────────────────────────
-        log_group = Adw.PreferencesGroup(title="Çıktı ve Oturum Analizi")
-        page.add(log_group)
+    # ── TAB 3: ÖLÇÜM & ÖNBELLEK ──────────────────────────────────────────────
+    def _build_bench_cache_tab(self) -> None:
+        page = Adw.PreferencesPage()
+        self.stack.add_titled_with_icon(page, "bench", "Ölçüm & Önbellek", "utilities-system-monitor-symbolic")
 
-        self.log_expander = Adw.ExpanderRow(
-            title="Kurulum Günlüğü / Son Oturum İstatistikleri",
-            subtitle="Otomatik kurulum veya oyun çıkışı analiz çıktısı burada görünür",
+        # 1) A/B Benchmark Comparison
+        ab_ctrl_group = Adw.PreferencesGroup(
+            title="A/B Benchmark Karşılaştırma",
+            description="work/ab-runs/*.log ve play.log kayıtlarından iki oturumu saf oynanış metrikleriyle (FG hariç temel FPS, p99, donmalar, CPU prep, VRAM) karşılaştırın.",
         )
-        self.log_expander.set_expanded(False)
+        page.add(ab_ctrl_group)
 
-        scrolled = Gtk.ScrolledWindow()
-        scrolled.set_min_content_height(210)
-        scrolled.set_max_content_height(340)
-        scrolled.set_margin_start(8)
-        scrolled.set_margin_end(8)
-        scrolled.set_margin_top(6)
-        scrolled.set_margin_bottom(8)
+        self.ab_combo_a = Adw.ComboRow(title="Baz Koşu (A)", subtitle="Referans / eski sürüm logu")
+        self.ab_combo_b = Adw.ComboRow(title="Yeni Koşu (B)", subtitle="Test edilen yeni sürüm logu")
+        ab_ctrl_group.add(self.ab_combo_a)
+        ab_ctrl_group.add(self.ab_combo_b)
 
-        self.log_view = Gtk.TextView()
-        self.log_view.set_editable(False)
-        self.log_view.set_monospace(True)
-        self.log_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
-        scrolled.set_child(self.log_view)
-        self.log_expander.add_row(scrolled)
-        log_group.add(self.log_expander)
+        ab_btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        ab_btn_box.set_margin_top(10)
+        ab_btn_box.set_margin_bottom(4)
+        ab_btn_box.set_halign(Gtk.Align.CENTER)
 
-        self.refresh_health()
+        self.ab_compare_btn = Gtk.Button(label="Karşılaştır (B − A)")
+        self.ab_compare_btn.add_css_class("suggested-action")
+        self.ab_compare_btn.add_css_class("pill")
+        self.ab_compare_btn.connect("clicked", self.on_ab_compare_clicked)
+        ab_btn_box.append(self.ab_compare_btn)
 
+        ab_reload_btn = Gtk.Button(label="Log Listesini Yenile")
+        ab_reload_btn.add_css_class("pill")
+        ab_reload_btn.connect("clicked", lambda *_: self.refresh_ab_log_list())
+        ab_btn_box.append(ab_reload_btn)
+
+        ab_ctrl_group.add(ab_btn_box)
+
+        self.ab_results_group = Adw.PreferencesGroup(
+            title="Saf Oynanış Fark Tablosu",
+            description="İki log seçip 'Karşılaştır' tuşuna basın.",
+        )
+        page.add(self.ab_results_group)
+
+        # 2) Safe Cache Inspector (100% READ-ONLY — ZERO delete buttons!)
+        self.cache_group = Adw.PreferencesGroup(
+            title="Güvenli Önbellek İnceleyici (Salt-Okunur)",
+            description="~/.cache/larp/ disk kullanımını yalnızca okur; hiçbir önbellek dosyasını silmez veya değiştirmez.",
+        )
+        page.add(self.cache_group)
+
+        cache_hdr = Adw.ActionRow(
+            title="Toplam Önbellek Boyutu (~/.cache/larp)",
+            subtitle="Taranıyor...",
+        )
+        self.cache_summary_row = cache_hdr
+        cache_btn_box = Gtk.Box(spacing=6)
+        cache_btn_box.set_valign(Gtk.Align.CENTER)
+
+        cache_rescan_btn = Gtk.Button(label="Yenile")
+        cache_rescan_btn.connect("clicked", lambda *_: self.refresh_cache_inspector())
+        cache_open_btn = Gtk.Button(label="Önbellek Klasörünü Aç")
+        cache_open_btn.connect("clicked", self.on_open_cache_dir)
+        cache_btn_box.append(cache_rescan_btn)
+        cache_btn_box.append(cache_open_btn)
+        cache_hdr.add_suffix(cache_btn_box)
+        self.cache_group.add(cache_hdr)
+
+    # ── Shared UI Helpers ────────────────────────────────────────────────────
     def _make_path_row(self, title: str, value: str, cb: Any) -> Adw.ActionRow:
         row = Adw.ActionRow(title=title, subtitle=value or "Seçilmedi")
         row.set_subtitle_lines(2)
@@ -492,6 +699,9 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         row.add_prefix(icon)
         self.health_icons[row] = icon
         row.set_subtitle(subtitle)
+
+    def _set_ini_editable(self, editable: bool) -> None:
+        self.quick_tweak_group.set_sensitive(editable)
 
     def toast(self, msg: str) -> None:
         self.toast_overlay.add_toast(Adw.Toast.new(msg))
@@ -522,6 +732,267 @@ class TuxlarpWindow(Adw.ApplicationWindow):
             return DLSS_MODES[idx][0]
         return "quality"
 
+    def refresh_all(self) -> None:
+        self.refresh_health()
+        self.sync_quick_tweaks_from_ini()
+        self.refresh_ab_log_list()
+        self.refresh_cache_inspector()
+
+    # ── Settings.ini Quick Tweaks Logic ──────────────────────────────────────
+    def sync_quick_tweaks_from_ini(self) -> None:
+        vals, _ = read_ini_values()
+        self._syncing_tweaks_ui = True
+        try:
+            for key, (combo, choices) in self.tweak_combos.items():
+                cur = vals.get(key)
+                idx = next((i for i, (v, _) in enumerate(choices) if v == cur), 0)
+                combo.set_selected(idx)
+        finally:
+            self._syncing_tweaks_ui = False
+
+    def on_quick_tweak_changed(self, combo: Adw.ComboRow, _pspec: Any, key: str) -> None:
+        if self._syncing_tweaks_ui or self.game_proc is not None or self.busy_setup:
+            return
+        _, choices = self.tweak_combos[key]
+        idx = combo.get_selected()
+        if not (0 <= idx < len(choices)):
+            return
+        val = choices[idx][0]
+        cmd = [sys.executable, "-B", str(SCRIPT_DIR / "apply-rtx3060-quality-settings.py"), "--set", f"{key}={val}", "--quiet"]
+        proc = subprocess.run(cmd, text=True, capture_output=True)
+        if proc.returncode == 0:
+            self.toast(f"settings.ini güncellendi: {key} = {val}")
+            self.refresh_health()
+        else:
+            self.toast(f"settings.ini hatası: {proc.stderr.strip() or proc.stdout.strip()}")
+            self.sync_quick_tweaks_from_ini()
+
+    # ── A/B Benchmark Comparison Logic ───────────────────────────────────────
+    def refresh_ab_log_list(self) -> None:
+        self._ab_logs = discover_ab_logs()
+        if not self._ab_logs:
+            empty = Gtk.StringList.new(["Log bulunamadı"])
+            self.ab_combo_a.set_model(empty)
+            self.ab_combo_b.set_model(Gtk.StringList.new(["Log bulunamadı"]))
+            self.ab_compare_btn.set_sensitive(False)
+            return
+        labels = [lbl for lbl, _ in self._ab_logs]
+        self.ab_combo_a.set_model(Gtk.StringList.new(labels))
+        self.ab_combo_b.set_model(Gtk.StringList.new(labels))
+        self.ab_compare_btn.set_sensitive(len(self._ab_logs) >= 2)
+
+        # Smart defaults: B = newest v130 or play.log (index 0); A = newest v3/rc2/baseline
+        idx_b = 0
+        idx_a = next(
+            (i for i, (lbl, _) in enumerate(self._ab_logs) if i != idx_b and any(k in lbl for k in ("v3", "baseline", "custom-rc2"))),
+            min(1, len(self._ab_logs) - 1),
+        )
+        self.ab_combo_a.set_selected(idx_a)
+        self.ab_combo_b.set_selected(idx_b)
+
+    def _clear_ab_rows(self) -> None:
+        for w in self._ab_rows:
+            self.ab_results_group.remove(w)
+        self._ab_rows.clear()
+
+    def on_ab_compare_clicked(self, *_args: Any) -> None:
+        if len(self._ab_logs) < 2:
+            self.toast("Karşılaştırma için en az 2 log dosyası gerekli")
+            return
+        ia = self.ab_combo_a.get_selected()
+        ib = self.ab_combo_b.get_selected()
+        if not (0 <= ia < len(self._ab_logs) and 0 <= ib < len(self._ab_logs)):
+            return
+        label_a, path_a = self._ab_logs[ia]
+        label_b, path_b = self._ab_logs[ib]
+        self.ab_compare_btn.set_sensitive(False)
+        self.ab_results_group.set_description("Analiz ediliyor…")
+
+        def worker() -> None:
+            cmd = [sys.executable, "-B", str(SCRIPT_DIR / "analyze-run.py"), "--json", str(path_a), str(path_b)]
+            proc = subprocess.run(cmd, text=True, capture_output=True)
+
+            def render() -> bool:
+                self.ab_compare_btn.set_sensitive(True)
+                self._clear_ab_rows()
+                if proc.returncode != 0:
+                    self.ab_results_group.set_description(f"Analiz hatası: {(proc.stderr or proc.stdout).strip()}")
+                    return False
+                try:
+                    data = json.loads(proc.stdout)
+                    a, b = data[0], data[1]
+                except Exception as e:
+                    self.ab_results_group.set_description(f"JSON ayrıştırma hatası: {e}")
+                    return False
+
+                use_pure = a.get("pure_windows", 0) > 0 and b.get("pure_windows", 0) > 0
+                mode_lbl = "Saf oynanış (>=4000 draw, FG-geçişsiz)" if use_pure else "Tüm oynanış (>=1000 draw)"
+                self.ab_results_group.set_description(f"{mode_lbl}\nA: {label_a}\nB: {label_b}")
+
+                if a.get("gameplay_windows", 0) == 0 or b.get("gameplay_windows", 0) == 0:
+                    r = Adw.ActionRow(title="Yetersiz telemetri", subtitle="Seçilen loglardan birinde oynanış penceresi bulunamadı.")
+                    self.ab_results_group.add(r)
+                    self._ab_rows.append(r)
+                    return False
+
+                def pct(num: int, den: int) -> float:
+                    return (100.0 * num / den) if den > 0 else 0.0
+
+                if use_pure:
+                    wa, wb = a["pure_windows"], b["pure_windows"]
+                    metrics = [
+                        ("Oynanış Penceresi", float(wa), float(wb), ".0f", " pencere", None),
+                        ("Temel FPS (FG hariç)", a["pure_fps_med"], b["pure_fps_med"], ".1f", " fps", True),
+                        ("p99 Kare Süresi", a["pure_p99_med_ms"], b["pure_p99_med_ms"], ".1f", " ms", False),
+                        ("En Uzun Kare (Max)", a["pure_longest_ms"], b["pure_longest_ms"], ".1f", " ms", False),
+                        (">100 ms Pencere Oranı", pct(a["pure_over_100ms"], wa), pct(b["pure_over_100ms"], wb), ".1f", "%", False),
+                        (">250 ms Pencere Oranı", pct(a["pure_over_250ms"], wa), pct(b["pure_over_250ms"], wb), ".1f", "%", False),
+                        ("CPU preparing (Ortanca)", a["pure_prep_med_ms"], b["pure_prep_med_ms"], ".1f", " ms", False),
+                        ("GPU Busy (Ortanca)", a["pure_busy_med"], b["pure_busy_med"], ".0f", "%", None),
+                        ("Tepe VRAM", float(a["vram_peak_mb"]), float(b["vram_peak_mb"]), ".0f", " MB", False),
+                        ("Tepe Process RSS", float(a["rss_peak_mb"]), float(b["rss_peak_mb"]), ".0f", " MB", False),
+                    ]
+                else:
+                    wa, wb = a["gameplay_windows"], b["gameplay_windows"]
+                    metrics = [
+                        ("Oynanış Penceresi", float(wa), float(wb), ".0f", " pencere", None),
+                        ("Temel FPS (FG hariç)", a["fps_med"], b["fps_med"], ".1f", " fps", True),
+                        ("p99 Kare Süresi", a["p99_med_ms"], b["p99_med_ms"], ".1f", " ms", False),
+                        ("En Uzun Kare (Max)", a["longest_ms"], b["longest_ms"], ".1f", " ms", False),
+                        (">100 ms Pencere Oranı", pct(a["win_over_100ms"], wa), pct(b["win_over_100ms"], wb), ".1f", "%", False),
+                        (">250 ms Pencere Oranı", pct(a["win_over_250ms"], wa), pct(b["win_over_250ms"], wb), ".1f", "%", False),
+                        ("CPU preparing (Ortanca)", a["prep_med_ms"], b["prep_med_ms"], ".1f", " ms", False),
+                        ("GPU Busy (Ortanca)", a["busy_med"], b["busy_med"], ".0f", "%", None),
+                        ("Tepe VRAM", float(a["vram_peak_mb"]), float(b["vram_peak_mb"]), ".0f", " MB", False),
+                        ("Tepe Process RSS", float(a["rss_peak_mb"]), float(b["rss_peak_mb"]), ".0f", " MB", False),
+                    ]
+
+                for title, va, vb, fmt, unit, higher_is_better in metrics:
+                    diff = vb - va
+                    sign = "+" if diff > 0 else ""
+                    row = Adw.ActionRow(
+                        title=title,
+                        subtitle=f"A: {format(va, fmt)}{unit}   →   B: {format(vb, fmt)}{unit}",
+                    )
+                    delta_lbl = Gtk.Label(label=f"{sign}{format(diff, fmt)}{unit}")
+                    delta_lbl.set_valign(Gtk.Align.CENTER)
+                    delta_lbl.add_css_class("monospace")
+                    if higher_is_better is not None and abs(diff) >= 0.05:
+                        improved = (diff > 0) if higher_is_better else (diff < 0)
+                        delta_lbl.add_css_class("success" if improved else "error")
+                    else:
+                        delta_lbl.add_css_class("dim-label")
+                    row.add_suffix(delta_lbl)
+                    self.ab_results_group.add(row)
+                    self._ab_rows.append(row)
+                return False
+
+            GLib.idle_add(render)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ── Safe Cache Inspector (100% READ-ONLY) ────────────────────────────────
+    def _clear_cache_rows(self) -> None:
+        for w in self._cache_rows:
+            self.cache_group.remove(w)
+        self._cache_rows.clear()
+
+    def refresh_cache_inspector(self) -> None:
+        self.cache_summary_row.set_subtitle("Taranıyor (salt-okunur)…")
+
+        def worker() -> None:
+            if not LARP_CACHE_DIR.is_dir():
+                def missing() -> bool:
+                    self._clear_cache_rows()
+                    self.cache_summary_row.set_subtitle("~/.cache/larp henüz oluşturulmamış")
+                    return False
+
+                GLib.idle_add(missing)
+                return
+
+            top_items: list[tuple[str, int, int, str]] = []
+            blob_items: list[tuple[str, int, int]] = []
+            grand_total = 0
+
+            for name, desc in (
+                ("pipelines", "Pipeline önbelleği (blobs-* + manifest + created-shaders.bin)"),
+                ("gl-shader-cache", "NVIDIA OpenGL/Vulkan sürücü shader önbelleği"),
+                ("shaders", "Çevrilmiş DXIL shader önbelleği (v1.3.0 kapsamlı anahtar)"),
+                ("dstorage", "DirectStorage akış önbelleği"),
+                ("images", "Önbellek görselleri"),
+            ):
+                p = LARP_CACHE_DIR / name
+                if p.exists():
+                    sz, cnt = dir_size_bytes(p)
+                    grand_total += sz
+                    top_items.append((name, sz, cnt, desc))
+
+            # Include any other top-level dirs/files safely
+            known = {"pipelines", "gl-shader-cache", "shaders", "dstorage", "images"}
+            try:
+                for entry in sorted(LARP_CACHE_DIR.iterdir(), key=lambda x: x.name):
+                    if entry.name in known:
+                        continue
+                    if entry.is_dir():
+                        sz, cnt = dir_size_bytes(entry)
+                    else:
+                        sz, cnt = entry.stat().st_size, 1
+                    grand_total += sz
+                    top_items.append((entry.name, sz, cnt, "Ek önbellek dizini"))
+            except OSError:
+                pass
+
+            pipe_dir = LARP_CACHE_DIR / "pipelines"
+            if pipe_dir.is_dir():
+                try:
+                    for sub in sorted(pipe_dir.iterdir(), key=lambda x: x.name):
+                        if sub.is_dir() and sub.name.startswith("blobs-"):
+                            sz, cnt = dir_size_bytes(sub)
+                            blob_items.append((sub.name, sz, cnt))
+                except OSError:
+                    pass
+            blob_items.sort(key=lambda x: x[1], reverse=True)
+
+            def render() -> bool:
+                self._clear_cache_rows()
+                self.cache_summary_row.set_subtitle(f"Toplam: {fmt_bytes(grand_total)} — salt-okunur tarama tamamlandı")
+                for name, sz, cnt, desc in sorted(top_items, key=lambda x: x[1], reverse=True):
+                    row = Adw.ActionRow(title=f"{name}/", subtitle=f"{desc} ({cnt} dosya)")
+                    lbl = Gtk.Label(label=fmt_bytes(sz))
+                    lbl.set_valign(Gtk.Align.CENTER)
+                    lbl.add_css_class("monospace")
+                    row.add_suffix(lbl)
+                    self.cache_group.add(row)
+                    self._cache_rows.append(row)
+
+                if blob_items:
+                    exp = Adw.ExpanderRow(
+                        title=f"pipelines/blobs-* Kırılımı ({len(blob_items)} küme)",
+                        subtitle="Her Proton / shader-key kümesi ayrı blobs-* klasöründe izole tutulur (salt-okunur)",
+                    )
+                    for bname, bsz, bcnt in blob_items:
+                        sub_row = Adw.ActionRow(title=bname, subtitle=f"{bcnt} dosya")
+                        blbl = Gtk.Label(label=fmt_bytes(bsz))
+                        blbl.set_valign(Gtk.Align.CENTER)
+                        blbl.add_css_class("monospace")
+                        sub_row.add_suffix(blbl)
+                        exp.add_row(sub_row)
+                    self.cache_group.add(exp)
+                    self._cache_rows.append(exp)
+                return False
+
+            GLib.idle_add(render)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_open_cache_dir(self, *_args: Any) -> None:
+        LARP_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            subprocess.Popen(["xdg-open", str(LARP_CACHE_DIR)])
+        except Exception as e:
+            self.toast(f"Klasör açılamadı: {e}")
+
+    # ── Runtime / Mode / Switch / Picker Handlers ────────────────────────────
     def on_runtime_profile_changed(self, *_args: Any) -> None:
         if self._syncing_runtime_ui:
             return
@@ -656,39 +1127,48 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         run_sh = rt / "linux/run.sh"
         if exe.is_file() and shadow_dxil.is_file() and run_sh.is_file():
             mb = exe.stat().st_size / (1024 * 1024)
-            prof_tag = "v1.3.0 Build v5" if self.selected_runtime_profile() == "v130" else (
+            prof_tag = "v1.3.0 Build v6" if self.selected_runtime_profile() == "v130" else (
                 "v1.2.6-rc.2 Build v3 Yedek" if self.selected_runtime_profile() == "rc2" else rt.name
             )
             self._set_row_status(self.row_binary, "ok", f"Hazır ({prof_tag}) — larp.exe ({mb:.1f} MiB) + shader-replace + linux/run.sh")
         else:
-            self._set_row_status(self.row_binary, "err", "Eksik — 'Otomatik Kur' ile v1.3.0-rc.1 runtime + Build v5 yerleştirin")
+            self._set_row_status(self.row_binary, "err", "Eksik — 'Otomatik Kur' ile v1.3.0-rc.1 runtime + Build v6 yerleştirin")
 
         # 5) settings.ini
-        cur_mode, has_bak = read_ini_mode()
+        vals, has_bak = read_ini_values()
+        cur_mode = vals.get("upscaler_mode")
         if cur_mode:
+            fg = vals.get("frame_generation", "?")
+            rfx = vals.get("reflex", "?")
             bak_txt = "yedek mevcut" if has_bak else "henüz yedeklenmedi"
-            self._set_row_status(self.row_ini, "ok", f"Aktif upscaler_mode = {cur_mode} ({bak_txt})")
+            self._set_row_status(self.row_ini, "ok", f"mode={cur_mode} • FG={fg} • Reflex={rfx} ({bak_txt})")
         else:
             self._set_row_status(self.row_ini, "warn", "settings.ini henüz yok ('Profili Uygula' ile oluşturulur)")
 
     def on_apply_ini_clicked(self, *_args: Any) -> None:
+        if self.game_proc is not None or self.busy_setup:
+            return
         mode = self.selected_mode()
-        cmd = [sys.executable, str(SCRIPT_DIR / "apply-rtx3060-quality-settings.py"), "--profile", mode]
+        cmd = [sys.executable, "-B", str(SCRIPT_DIR / "apply-rtx3060-quality-settings.py"), "--profile", mode]
         proc = subprocess.run(cmd, text=True, capture_output=True)
         out = (proc.stdout or "") + (proc.stderr or "")
         self.append_log(f"$ {' '.join(cmd)}\n{out}\n", clear=True)
         self.refresh_health()
+        self.sync_quick_tweaks_from_ini()
         if proc.returncode == 0:
             self.toast(f"settings.ini ({mode}) profili uygulandı")
         else:
             self.toast("settings.ini uygulanırken hata oluştu")
 
     def on_restore_ini_clicked(self, *_args: Any) -> None:
-        cmd = [sys.executable, str(SCRIPT_DIR / "apply-rtx3060-quality-settings.py"), "--profile", "restore"]
+        if self.game_proc is not None or self.busy_setup:
+            return
+        cmd = [sys.executable, "-B", str(SCRIPT_DIR / "apply-rtx3060-quality-settings.py"), "--profile", "restore"]
         proc = subprocess.run(cmd, text=True, capture_output=True)
         out = (proc.stdout or "") + (proc.stderr or "")
         self.append_log(f"$ {' '.join(cmd)}\n{out}\n", clear=True)
         self.refresh_health()
+        self.sync_quick_tweaks_from_ini()
         if proc.returncode == 0:
             self.toast("Orijinal settings.ini yedekten geri yüklendi")
         else:
@@ -722,20 +1202,21 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         if not PLAY_LOG.is_file():
             self.toast("~/.local/share/larp/play.log bulunamadı")
             return
-        cmd = [sys.executable, str(SCRIPT_DIR / "analyze-run.py"), str(PLAY_LOG)]
+        cmd = [sys.executable, "-B", str(SCRIPT_DIR / "analyze-run.py"), str(PLAY_LOG)]
         proc = subprocess.run(cmd, text=True, capture_output=True)
         self.append_log((proc.stdout or "") + (proc.stderr or ""), clear=True, expand=True)
         self.toast("Son oturum analizi güncellendi")
 
     def on_auto_setup_clicked(self, *_args: Any) -> None:
-        if self.busy_setup:
+        if self.busy_setup or self.game_proc is not None:
             return
         if self.selected_runtime_profile() == "rc2":
-            self.toast("Eski Build v3 yedeği korunur; Otomatik Kur için 'v1.3.0-rc.1 — Build v5' seçin")
+            self.toast("Eski Build v3 yedeği korunur; Otomatik Kur için 'v1.3.0-rc.1 — Build v6' seçin")
             return
         self.busy_setup = True
         self.setup_btn.set_sensitive(False)
         self.launch_btn.set_sensitive(False)
+        self._set_ini_editable(False)
         mode = self.selected_mode()
         rt = pathlib.Path(self.cfg["runtime_dir"])
         proton = pathlib.Path(self.cfg["proton_dir"])
@@ -744,13 +1225,15 @@ class TuxlarpWindow(Adw.ApplicationWindow):
             self.busy_setup = False
             self.setup_btn.set_sensitive(True)
             self.launch_btn.set_sensitive(self.game_proc is None)
+            self._set_ini_editable(self.game_proc is None)
             self.refresh_health()
+            self.sync_quick_tweaks_from_ini()
             self.toast(msg)
             return False
 
         def worker() -> None:
             try:
-                self.append_log(f"=== Tuxlarp Otomatik Kurulum (v1.3.0-linux-rc.1 / Build v5) ===\nHedef runtime: {rt}\n\n", clear=True)
+                self.append_log(f"=== Tuxlarp Otomatik Kurulum (v1.3.0-linux-rc.1 / Build v6) ===\nHedef runtime: {rt}\n\n", clear=True)
                 rt.mkdir(parents=True, exist_ok=True)
 
                 need_full_pack = not (
@@ -766,7 +1249,6 @@ class TuxlarpWindow(Adw.ApplicationWindow):
                         tmp = pathlib.Path(td)
                         zip_path = tmp / V130_FULL_ZIP
                         expected_sha = V130_FULL_ZIP_SHA256
-                        # Also try release sha256.txt if published, else fall back to pinned release digest
                         try:
                             sha_path = tmp / V130_SHA256_TXT
                             urllib.request.urlretrieve(f"{V130_RELEASE_BASE}/{V130_SHA256_TXT}", sha_path)
@@ -824,7 +1306,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
                             linked += 1
                     self.append_log(f"2/4) ~/.local/share/larp/dlss kontrol edildi ({linked} yeni DLL kopyalandı).\n")
 
-                # Step 3: Atomically overlay locally compiled Build v5 larp.exe + updated DXILs + fixed linux/run.sh
+                # Step 3: Atomically overlay locally compiled Build v6 larp.exe + updated DXILs + fixed linux/run.sh
                 built_exe = REPO_ROOT / "target/x86_64-pc-windows-msvc/release/larp.exe"
                 built_shaders = REPO_ROOT / "target/shader-replace"
                 repo_run_sh = REPO_ROOT / "linux/run.sh"
@@ -842,7 +1324,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
                                     dst = rt / "bin/shader-replace" / sub / f"{h}.compute.dxil"
                                     atomic_copy(src, dst)
                                     copied_dxil += 1
-                    self.append_log(f"3/4) Özel Build v5 larp.exe, {copied_dxil} güncellenmiş gölge/RT DXIL ve F10-uyumlu linux/run.sh atomik olarak yerleştirildi.\n")
+                    self.append_log(f"3/4) Özel Build v6 larp.exe, {copied_dxil} güncellenmiş gölge/RT DXIL ve F10-uyumlu linux/run.sh atomik olarak yerleştirildi.\n")
                 else:
                     self.append_log("3/4) Yerel derlenmiş target/.../larp.exe bulunamadı (mevcut bin/larp.exe korundu; derlemek için 'bash linux/build.sh').\n")
 
@@ -860,7 +1342,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
                 # Step 4: Apply verified RTX 3060 settings.ini profile
                 self.append_log(f"4/4) settings.ini ({mode}) profili uygulanıyor (ilk çalıştırmada otomatik yedeklenir)...\n")
                 p = subprocess.run(
-                    [sys.executable, str(SCRIPT_DIR / "apply-rtx3060-quality-settings.py"), "--profile", mode],
+                    [sys.executable, "-B", str(SCRIPT_DIR / "apply-rtx3060-quality-settings.py"), "--profile", mode],
                     text=True,
                     capture_output=True,
                 )
@@ -878,7 +1360,6 @@ class TuxlarpWindow(Adw.ApplicationWindow):
 
     def build_launch_env(self, rt: pathlib.Path, proton: pathlib.Path) -> dict[str, str]:
         env = os.environ.copy()
-        # Base verified profile from profile-rtx3060-16gb.env
         env.update(parse_env_file(SCRIPT_DIR / "profile-rtx3060-16gb.env"))
 
         # Keep settings.ini & F10 unlocked in linux/run.sh
@@ -887,7 +1368,6 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         if (rt / "bin/dlss").is_dir():
             env["LARP_LINUX_DLSS_DIR"] = str(rt / "bin/dlss")
 
-        # Apply UI switches
         if self.sw_mfg.get_active():
             env["LARP_MFG_UNLOCKER"] = "1"
             env["PROTON_NVIDIA_NVCUDA"] = "1"
@@ -927,7 +1407,6 @@ class TuxlarpWindow(Adw.ApplicationWindow):
 
         env["LARP_PREP_PROFILE"] = "1" if self.sw_prof.get_active() else "0"
 
-        # Never force-lock F10 settings or re-introduce bad flags
         for bad in (
             "LARP_PIPELINE_WAIT_MS",
             "LARP_XMA_PRIORITY",
@@ -953,7 +1432,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         mode = self.selected_mode()
 
         if not game_exe.is_file():
-            self.toast("Önce game_scarlett_master.exe dosyasını seçin")
+            self.toast("Önce Ayarlar sekmesinden game_scarlett_master.exe seçin")
             return
         if not (rt / "linux/run.sh").is_file() or not (rt / "bin/larp.exe").is_file():
             self.toast("Runtime eksik — önce 'Otomatik Kur / Onar' çalıştırın")
@@ -962,15 +1441,14 @@ class TuxlarpWindow(Adw.ApplicationWindow):
             self.toast("Geçerli bir GE-Proton11-17+ klasörü seçin")
             return
 
-        # Pre-launch: update ONLY upscaler_mode in settings.ini (keeps F10 unlocked!)
         if SETTINGS_INI.is_file():
             subprocess.run(
-                [sys.executable, str(SCRIPT_DIR / "apply-rtx3060-quality-settings.py"), "--set-mode", mode, "--quiet"],
+                [sys.executable, "-B", str(SCRIPT_DIR / "apply-rtx3060-quality-settings.py"), "--set-mode", mode, "--quiet"],
                 check=False,
             )
         else:
             subprocess.run(
-                [sys.executable, str(SCRIPT_DIR / "apply-rtx3060-quality-settings.py"), "--profile", mode],
+                [sys.executable, "-B", str(SCRIPT_DIR / "apply-rtx3060-quality-settings.py"), "--profile", mode],
                 check=False,
             )
 
@@ -981,6 +1459,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         self.launch_btn.set_sensitive(False)
         self.launch_btn.set_label("Oyun Çalışıyor…")
         self.setup_btn.set_sensitive(False)
+        self._set_ini_editable(False)
         self.append_log(
             f"=== Başlatılıyor: DLSS {mode.upper()} ===\n"
             f"Runtime   : {rt}\n"
@@ -1006,7 +1485,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
             self.append_log(f"\nOyun kapandı (çıkış kodu: {rc}).\n")
             if PLAY_LOG.is_file():
                 an = subprocess.run(
-                    [sys.executable, str(SCRIPT_DIR / "analyze-run.py"), str(PLAY_LOG)],
+                    [sys.executable, "-B", str(SCRIPT_DIR / "analyze-run.py"), str(PLAY_LOG)],
                     text=True,
                     capture_output=True,
                 )
@@ -1016,7 +1495,8 @@ class TuxlarpWindow(Adw.ApplicationWindow):
                 self.launch_btn.set_sensitive(True)
                 self.launch_btn.set_label("Oyunu Başlat")
                 self.setup_btn.set_sensitive(True)
-                self.refresh_health()
+                self._set_ini_editable(True)
+                self.refresh_all()
                 self.toast("Oturum bitti — analiz günlüğe yazıldı")
                 return False
 

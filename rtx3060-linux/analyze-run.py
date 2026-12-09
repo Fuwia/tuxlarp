@@ -8,6 +8,7 @@ streaming refusals, VRAM and process RSS.
 """
 
 import argparse
+import json
 import pathlib
 import re
 import shutil
@@ -295,6 +296,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="LARP GTA VI log analiz ve A/B karşılaştırma aracı")
     ap.add_argument("logs", nargs="*", help="İncelenecek 1 veya 2 log dosyası (boş bırakılırsa ~/.local/share/larp/play.log)")
     ap.add_argument("--save", metavar="NAME", help="Mevcut play.log dosyasını work/ab-runs/<NAME>.log olarak arşivle")
+    ap.add_argument("--json", action="store_true", help="Özet metrikleri makine-okunur JSON dizisi olarak yazdır")
     args = ap.parse_args()
 
     default_log = pathlib.Path.home() / ".local/share/larp/play.log"
@@ -313,6 +315,17 @@ def main() -> int:
         targets = [pathlib.Path(p) for p in args.logs]
 
     parsed = [parse_log(p) for p in targets]
+    if args.json:
+        out = []
+        for s in parsed:
+            item = {k: v for k, v in s.items() if k != "prep_prof"}
+            if s["prep_prof"]:
+                labels = ["ask_once", "steps", "flush_snap", "tex_send", "open_uses", "copy_send", "sparse_card"]
+                item["prep_prof_med"] = {labels[i]: round(statistics.median([row[i] for row in s["prep_prof"]]), 2) for i in range(7)}
+                item["prep_prof_max"] = {labels[i]: round(max(row[i] for row in s["prep_prof"]), 2) for i in range(7)}
+            out.append(item)
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
     for s in parsed:
         print_single(s)
     if len(parsed) == 2:

@@ -1715,7 +1715,9 @@ fn complete(
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
-        Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone(), evicted).then_some(name),
+        Some(name) if whole => {
+            store.enter(name, r.key, &hosted, hashes.clone(), inputs.frame, inputs.started, evicted).then_some(name)
+        }
         _ => None,
     };
     if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
@@ -1777,9 +1779,31 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 /// submissions running at the drop have finished (`crate::host::retire`).
 const GOING_FRAMES: u64 = 3;
 
+/// Texture handle abstraction for [`Store`] so unit tests can exercise real
+/// store state transitions without constructing live D3D12 resources.
+trait StoreTexture: Clone {
+    fn same(&self, other: &Self) -> bool;
+    fn unmade(&self) -> bool;
+    fn bytes(&self) -> Option<u64>;
+}
+
+impl StoreTexture for Arc<Hosted> {
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(self, other)
+    }
+
+    fn unmade(&self) -> bool {
+        Hosted::unmade(self)
+    }
+
+    fn bytes(&self) -> Option<u64> {
+        Hosted::bytes(self)
+    }
+}
+
 /// A texture of the store.
-struct Stored {
-    hosted: Arc<Hosted>,
+struct Stored<T = Arc<Hosted>> {
+    hosted: T,
     /// The description it is of: a name found with another is not taken.
     key: [u32; 14],
     /// The handles that show it and the open changes that took it; none:
@@ -1789,6 +1813,42 @@ struct Stored {
     bytes: u64,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
+}
+
+/// `first` mip levels present in [`Store`] indexed by `(path, index)` for
+/// `O(1)` lookup of finer or coarser variants of the same texture.
+#[derive(Default)]
+struct ContentIndex(HashMap<(u32, u32), Vec<u32>>);
+
+impl ContentIndex {
+    fn insert(&mut self, name: Name) {
+        let levels = self.0.entry((name.path, name.index)).or_default();
+        if !levels.contains(&name.first) {
+            levels.push(name.first);
+        }
+    }
+
+    fn remove(&mut self, name: Name) {
+        if let Some(levels) = self.0.get_mut(&(name.path, name.index)) {
+            levels.retain(|&f| f != name.first);
+            if levels.is_empty() {
+                self.0.remove(&(name.path, name.index));
+            }
+        }
+    }
+
+    fn has_finer(&self, name: Name) -> bool {
+        self.0
+            .get(&(name.path, name.index))
+            .is_some_and(|levels| levels.iter().any(|&f| f < name.first))
+    }
+
+    fn coarser_first_levels(&self, name: Name) -> Vec<u32> {
+        let Some(levels) = self.0.get(&(name.path, name.index)) else {
+            return Vec::new();
+        };
+        levels.iter().copied().filter(|&f| f > name.first).collect()
+    }
 }
 
 static KEPT_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1826,9 +1886,9 @@ impl TrimInputs {
 
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
-#[derive(Default)]
-struct Store {
-    by_name: HashMap<Name, Stored>,
+struct Store<T = Arc<Hosted>> {
+    by_name: HashMap<Name, Stored<T>>,
+    by_content: ContentIndex,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
     tick: u64,
@@ -1842,15 +1902,71 @@ struct Store {
     limit: u64,
 }
 
-impl Store {
+impl<T> Default for Store<T> {
+    fn default() -> Self {
+        Self {
+            by_name: HashMap::new(),
+            by_content: ContentIndex::default(),
+            kept: BTreeMap::new(),
+            tick: 0,
+            kept_bytes: 0,
+            going: VecDeque::new(),
+            looked: None,
+            limit: 0,
+        }
+    }
+}
+
+impl<T: StoreTexture> Store<T> {
     fn sync_flags(&self) {
         KEPT_NONEMPTY.store(!self.kept.is_empty(), Relaxed);
+    }
+
+    fn insert_entry(&mut self, name: Name, stored: Stored<T>) -> Option<Stored<T>> {
+        let prev = self.by_name.insert(name, stored);
+        self.by_content.insert(name);
+        prev
+    }
+
+    fn remove_entry(&mut self, name: Name) -> Option<Stored<T>> {
+        let removed = self.by_name.remove(&name)?;
+        self.by_content.remove(name);
+        Some(removed)
+    }
+
+    fn has_finer(&self, name: Name) -> bool {
+        self.by_content.has_finer(name)
+    }
+
+    /// Drops older coarser kept entries (`entry.first > name.first`) for the
+    /// same `(path, index)` when a finer level set is inserted or kept,
+    /// collecting evicted entries into `evicted` so drops happen outside `MIPS.lock()`.
+    fn drop_coarser_kept(&mut self, name: Name, frame: u64, started: u64, evicted: &mut Vec<Stored<T>>) {
+        let coarser: Vec<Name> = self
+            .by_content
+            .coarser_first_levels(name)
+            .into_iter()
+            .filter_map(|first| {
+                let candidate = Name { path: name.path, index: name.index, first };
+                self.by_name.get(&candidate).is_some_and(|s| s.users == 0).then_some(candidate)
+            })
+            .collect();
+        for candidate in coarser {
+            if let Some(s) = self.remove_entry(candidate) {
+                self.kept.remove(&s.since);
+                self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+                self.going.push_back((started, frame, s.bytes));
+                add(SUPERSEDED, 1);
+                evicted.push(s);
+            }
+        }
+        self.sync_flags();
     }
 
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
-    fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
+    fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(T, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
             return None;
@@ -1887,14 +2003,18 @@ impl Store {
     /// on, made by a change that was not found: the store's, with that
     /// handle its user, unless a texture of the name has users already (it
     /// was read again while another was on its way: shown, not indexed). A
-    /// kept one of the name is dropped for it (into `evicted`).
+    /// kept one of the name (and any coarser kept sets of the same content)
+    /// is dropped for it (into `evicted`).
+    #[allow(clippy::too_many_arguments)]
     fn enter(
         &mut self,
         name: Name,
         key: [u32; 14],
-        hosted: &Arc<Hosted>,
+        hosted: &T,
         hashes: Option<Arc<Hashes>>,
-        evicted: &mut Vec<Stored>,
+        frame: u64,
+        started: u64,
+        evicted: &mut Vec<Stored<T>>,
     ) -> bool {
         if let Some(s) = self.by_name.get(&name) {
             if s.users > 0 {
@@ -1907,40 +2027,56 @@ impl Store {
             add(SUPERSEDED, 1);
         }
         if let Some(prev) =
-            self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes })
+            self.insert_entry(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes })
         {
             evicted.push(prev);
         }
+        self.drop_coarser_kept(name, frame, started, evicted);
         true
     }
 
     /// One user of `name`'s texture `hosted` lets it go (a handle released,
     /// another texture shown in its place, a found change discarded). With
-    /// none left it is kept, if the host made it; else it leaves the store.
+    /// none left it is kept, if the host made it (and no finer mip set of
+    /// the same texture is already in the store); else it leaves the store.
     fn release(
         &mut self,
         name: Name,
-        hosted: &Arc<Hosted>,
+        hosted: &T,
         inputs: &TrimInputs,
-        evicted: &mut Vec<Stored>,
+        evicted: &mut Vec<Stored<T>>,
     ) -> bool {
-        let Some(s) = self.by_name.get_mut(&name).filter(|s| Arc::ptr_eq(&s.hosted, hosted)) else { return false };
-        s.users = s.users.saturating_sub(1);
-        if s.users > 0 {
-            return false;
-        }
-        let Some(bytes) = s.hosted.bytes() else {
-            if let Some(removed) = self.by_name.remove(&name) {
+        let bytes = {
+            let Some(s) = self.by_name.get_mut(&name).filter(|s| s.hosted.same(hosted)) else { return false };
+            s.users = s.users.saturating_sub(1);
+            if s.users > 0 {
+                return false;
+            }
+            s.hosted.bytes()
+        };
+        let Some(bytes) = bytes else {
+            if let Some(removed) = self.remove_entry(name) {
                 evicted.push(removed);
             }
             return false;
         };
+        if self.has_finer(name) {
+            if let Some(removed) = self.remove_entry(name) {
+                evicted.push(removed);
+            }
+            self.going.push_back((inputs.started, inputs.frame, bytes));
+            add(SUPERSEDED, 1);
+            return false;
+        }
         self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
+        if let Some(s) = self.by_name.get_mut(&name) {
+            (s.since, s.bytes) = (self.tick, bytes);
+        }
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         self.sync_flags();
         add(KEPT_ENTERED, 1);
+        self.drop_coarser_kept(name, inputs.frame, inputs.started, evicted);
         self.trim(inputs, evicted)
     }
 
@@ -1952,7 +2088,7 @@ impl Store {
     /// Evicted entries are collected into `evicted` so their drops happen
     /// after `MIPS.lock()` is released. Returns `true` if a per-frame query
     /// was skipped before lock acquisition and must be retried.
-    fn trim(&mut self, inputs: &TrimInputs, evicted: &mut Vec<Stored>) -> bool {
+    fn trim(&mut self, inputs: &TrimInputs, evicted: &mut Vec<Stored<T>>) -> bool {
         if self.kept.is_empty() {
             self.sync_flags();
             return false;
@@ -2002,7 +2138,7 @@ impl Store {
         false
     }
 
-    fn trim_to_limit(&mut self, frame: u64, started: u64, evicted: &mut Vec<Stored>) {
+    fn trim_to_limit(&mut self, frame: u64, started: u64, evicted: &mut Vec<Stored<T>>) {
         while self.limit == 0 || self.kept_bytes > self.limit {
             if self.drop_oldest(frame, started, evicted).is_none() {
                 break;
@@ -2012,9 +2148,9 @@ impl Store {
 
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept.
-    fn drop_oldest(&mut self, frame: u64, started: u64, evicted: &mut Vec<Stored>) -> Option<u64> {
+    fn drop_oldest(&mut self, frame: u64, started: u64, evicted: &mut Vec<Stored<T>>) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
-        let s = self.by_name.remove(&name)?;
+        let s = self.remove_entry(name)?;
         let bytes = s.bytes;
         self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
         self.going.push_back((started, frame, bytes));
@@ -2209,7 +2345,7 @@ mod kept_cap_tests {
             let name = make_name(i);
             store.kept.insert(store.tick, name);
             store.kept_bytes += 100 << 20;
-            store.by_name.insert(
+            store.insert_entry(
                 name,
                 super::Stored {
                     hosted,

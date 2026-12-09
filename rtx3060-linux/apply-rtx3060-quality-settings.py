@@ -62,6 +62,14 @@ PROFILES: dict[str, dict[str, str]] = {
 }
 
 ALLOWED_MODES = ("quality", "balanced", "performance")
+ALLOWED_QUICK_TWEAKS: dict[str, tuple[str, ...]] = {
+    "upscaler_mode": ALLOWED_MODES,
+    "frame_generation": ("off", "2x", "3x", "4x"),
+    "reflex": ("off", "on", "boost"),
+    "upscaler_sharpening": ("off", "0.1", "0.2", "0.3"),
+    "texture_level_bias": ("-0.5", "default", "-1"),
+    "motion_blur": ("off", "on"),
+}
 KEY_LINE_RE = re.compile(r"^([A-Za-z0-9_]+)(\s*=\s*)(.*)$")
 
 
@@ -115,10 +123,23 @@ def main() -> int:
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--profile", choices=("quality", "balanced", "performance", "restore"), help="Full profile to apply or restore")
     group.add_argument("--set-mode", choices=ALLOWED_MODES, help="Update only upscaler_mode while keeping all other F10 tweaks")
+    group.add_argument("--set", dest="set_kv", metavar="KEY=VALUE", help="Safely update one validated quick-tweak key (with backup)")
     parser.add_argument("--ini", type=pathlib.Path, default=DEFAULT_INI, help=f"Path to settings.ini (default: {DEFAULT_INI})")
     parser.add_argument("--dry-run", action="store_true", help="Show changes without modifying settings.ini")
     parser.add_argument("--quiet", action="store_true", help="Suppress output when no changes are needed")
     args = parser.parse_args()
+
+    quick_updates: dict[str, str] | None = None
+    if args.set_kv is not None:
+        if "=" not in args.set_kv:
+            print(f"ERROR: expected KEY=VALUE, got: {args.set_kv}", file=sys.stderr)
+            return 2
+        k, v = (part.strip() for part in args.set_kv.split("=", 1))
+        allowed = ALLOWED_QUICK_TWEAKS.get(k)
+        if allowed is None or v not in allowed:
+            print(f"ERROR: unsupported quick-tweak {k}={v}", file=sys.stderr)
+            return 2
+        quick_updates = {k: v}
 
     ini_path: pathlib.Path = args.ini
     if not ini_path.exists():
@@ -126,10 +147,10 @@ def main() -> int:
             print(f"ERROR: settings.ini not found: {ini_path}", file=sys.stderr)
             return 1
         if args.dry_run:
-            print(f"[dry-run] Would create {ini_path} with profile={args.profile or args.set_mode}")
+            print(f"[dry-run] Would create {ini_path} with profile={args.profile or args.set_mode or args.set_kv}")
             return 0
         ini_path.parent.mkdir(parents=True, exist_ok=True)
-        updates = {"upscaler_mode": args.set_mode} if args.set_mode else PROFILES[args.profile]
+        updates = quick_updates if quick_updates is not None else ({"upscaler_mode": args.set_mode} if args.set_mode else PROFILES[args.profile])
         pic_keys = {"resolution", "upscaler", "upscaler_mode", "upscaler_sharpening", "frame_generation", "frame_generator", "reflex", "antilag2", "texture_detail", "motion_blur"}
         lines = ["[picture]"]
         for k, v in updates.items():
@@ -161,7 +182,10 @@ def main() -> int:
     if not args.dry_run:
         ensure_backup(ini_path)
 
-    if args.set_mode:
+    if quick_updates is not None:
+        updates = quick_updates
+        label = args.set_kv
+    elif args.set_mode:
         updates = {"upscaler_mode": args.set_mode}
         label = f"mode={args.set_mode}"
     else:
