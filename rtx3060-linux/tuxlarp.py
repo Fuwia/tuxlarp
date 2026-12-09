@@ -48,6 +48,10 @@ APP_ID = "com.cukdev.Tuxlarp"
 APP_TITLE = "Tuxlarp"
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+import settings_presets  # noqa: E402
+
 REPO_ROOT = SCRIPT_DIR.parent
 CONFIG_DIR = pathlib.Path.home() / ".config" / "tuxlarp"
 CONFIG_PATH = CONFIG_DIR / "config.json"
@@ -88,6 +92,7 @@ CONSOLE_PROFILES: list[tuple[str, str, str]] = [
 
 RESOLUTION_PRESETS: list[tuple[str, str]] = [
     ("1920x1080", "1920×1080 (1080p — önerilen)"),
+    ("1664x936", "1664×936 (936p — resmi oyun çözünürlüğü)"),
     ("1600x900", "1600×900 (900p — ekstra FPS)"),
     ("1366x768", "1366×768 (768p)"),
     ("1280x720", "1280×720 (720p — yüksek FPS)"),
@@ -278,6 +283,7 @@ def load_config() -> dict[str, Any]:
         "config_version": 8,
         "mode": "quality",
         "console_profile": "series-s",
+        "graphics_preset": "rtx3060-sweetspot",
         "runtime_profile": det_profile,
         "game_exe": detect_game_exe(),
         "runtime_dir": det_runtime,
@@ -553,6 +559,71 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         page = Adw.PreferencesPage()
         self.stack.add_titled_with_icon(page, "settings", "Ayarlar", "emblem-system-symbolic")
 
+        # 0) RTX 3060 12 GB + Ryzen 5 3600 In-Game Graphics Presets & F10 Import/Export
+        self.preset_group = Adw.PreferencesGroup(
+            title="RTX 3060 Grafik Presetleri & Import / Export",
+            description="Oyun içi 81 grafik ayarını RTX 3060 12 GB + Ryzen 5 3600'e göre tek tıkla uygular; mevcut DLSS modunuzu ve çözünürlüğünüzü korur. F10 Export/Import (.ini) formatıyla %100 uyumludur.",
+        )
+        page.add(self.preset_group)
+
+        self.preset_combo = Adw.ComboRow(
+            title="Oyun İçi Grafik Preseti",
+            subtitle=settings_presets.BUILTIN_PRESETS[0]["subtitle"],
+        )
+        self.preset_combo.set_model(Gtk.StringList.new([p["title"] for p in settings_presets.BUILTIN_PRESETS]))
+        saved_preset = str(self.cfg.get("graphics_preset", "rtx3060-sweetspot"))
+        p_idx = next((i for i, p in enumerate(settings_presets.BUILTIN_PRESETS) if p["id"] == saved_preset), 0)
+        self.preset_combo.set_selected(p_idx)
+        self.preset_combo.set_subtitle(settings_presets.BUILTIN_PRESETS[p_idx]["subtitle"])
+        self.preset_combo.connect("notify::selected", self.on_graphics_preset_changed)
+        self.preset_group.add(self.preset_combo)
+
+        preset_apply_row = Adw.ActionRow(
+            title="Seçili Preseti Uygula",
+            subtitle="İlk uygulamada mevcut ayarlarınız otomatik varsayılan yedeğe kaydedilir (bir sonraki açılışta geçerli)",
+        )
+        preset_btn_box = Gtk.Box(spacing=6)
+        preset_btn_box.set_valign(Gtk.Align.CENTER)
+        self.preset_info_btn = Gtk.Button(label="İçeriği Gör")
+        self.preset_info_btn.connect("clicked", self.on_show_preset_details)
+        self.preset_apply_btn = Gtk.Button(label="Preseti Uygula")
+        self.preset_apply_btn.add_css_class("suggested-action")
+        self.preset_apply_btn.connect("clicked", self.on_apply_graphics_preset)
+        preset_btn_box.append(self.preset_info_btn)
+        preset_btn_box.append(self.preset_apply_btn)
+        preset_apply_row.add_suffix(preset_btn_box)
+        self.preset_group.add(preset_apply_row)
+
+        self.default_snap_row = Adw.ActionRow(
+            title="Kendi Varsayılan Yedeğin (Snapshot)",
+            subtitle=settings_presets.user_default_info() or "Henüz kaydedilmedi — ilk preset uygulamasında otomatik alınır",
+        )
+        snap_btn_box = Gtk.Box(spacing=6)
+        snap_btn_box.set_valign(Gtk.Align.CENTER)
+        self.save_default_btn = Gtk.Button(label="Varsayılanı Kaydet")
+        self.save_default_btn.connect("clicked", self.on_save_user_default)
+        self.restore_default_btn = Gtk.Button(label="Varsayılana Dön")
+        self.restore_default_btn.connect("clicked", self.on_restore_user_default)
+        snap_btn_box.append(self.save_default_btn)
+        snap_btn_box.append(self.restore_default_btn)
+        self.default_snap_row.add_suffix(snap_btn_box)
+        self.preset_group.add(self.default_snap_row)
+
+        io_row = Adw.ActionRow(
+            title="Ayarları Dışa / İçe Aktar (F10 Uyumlu .ini)",
+            subtitle="larp-settings-export.ini (F10 > Export/Import) veya settings.ini dosyalarını paylaşın ve yükleyin",
+        )
+        io_btn_box = Gtk.Box(spacing=6)
+        io_btn_box.set_valign(Gtk.Align.CENTER)
+        self.export_ini_btn = Gtk.Button(label="Dışa Aktar…")
+        self.export_ini_btn.connect("clicked", self.on_export_settings_ini)
+        self.import_ini_btn = Gtk.Button(label="İçe Aktar…")
+        self.import_ini_btn.connect("clicked", self.on_import_settings_ini)
+        io_btn_box.append(self.export_ini_btn)
+        io_btn_box.append(self.import_ini_btn)
+        io_row.add_suffix(io_btn_box)
+        self.preset_group.add(io_row)
+
         # 1) In-App settings.ini Quick Tweaks
         self.quick_tweak_group = Adw.PreferencesGroup(
             title="Hızlı settings.ini Ayarları",
@@ -782,6 +853,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         row.set_subtitle(subtitle)
 
     def _set_ini_editable(self, editable: bool) -> None:
+        self.preset_group.set_sensitive(editable)
         self.quick_tweak_group.set_sensitive(editable)
         self.res_combo.set_sensitive(editable)
         self.res_custom_row.set_sensitive(editable)
@@ -895,6 +967,137 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         if not txt:
             return
         self._apply_resolution_value(txt)
+
+    # ── Graphics Presets, User Default Snapshot & F10 Export/Import ──────────
+    def selected_graphics_preset(self) -> dict[str, str]:
+        idx = self.preset_combo.get_selected()
+        if 0 <= idx < len(settings_presets.BUILTIN_PRESETS):
+            return settings_presets.BUILTIN_PRESETS[idx]
+        return settings_presets.BUILTIN_PRESETS[0]
+
+    def _refresh_default_snap_subtitle(self) -> None:
+        info = settings_presets.user_default_info()
+        self.default_snap_row.set_subtitle(
+            info or "Henüz kaydedilmedi — ilk preset uygulamasında otomatik alınır"
+        )
+
+    def on_graphics_preset_changed(self, *_args: Any) -> None:
+        meta = self.selected_graphics_preset()
+        self.preset_combo.set_subtitle(meta["subtitle"])
+        self.cfg["graphics_preset"] = meta["id"]
+        save_config(self.cfg)
+
+    def on_show_preset_details(self, *_args: Any) -> None:
+        meta = self.selected_graphics_preset()
+        dlg = Adw.AlertDialog(
+            heading=meta["title"],
+            body=meta["summary"],
+        )
+        dlg.add_response("close", "Kapat")
+        dlg.set_default_response("close")
+        dlg.present(self)
+
+    def on_apply_graphics_preset(self, *_args: Any) -> None:
+        if self.game_proc is not None or self.busy_setup:
+            return
+        meta = self.selected_graphics_preset()
+        try:
+            changes, _ = settings_presets.apply_builtin_preset(
+                meta["id"],
+                ini_path=SETTINGS_INI,
+                preserve_mode_and_res=True,
+            )
+            self._refresh_default_snap_subtitle()
+            self.sync_quick_tweaks_from_ini()
+            self.refresh_health()
+            if changes:
+                self.toast(f"Preset uygulandı: {meta['title']} ({len(changes)} ayar güncellendi)")
+                summary = "\n".join(f"  {k}: {old} -> {new}" for k, old, new in changes[:40])
+                if len(changes) > 40:
+                    summary += f"\n  ... (+{len(changes) - 40} ayar daha)"
+                self.append_log(f"=== Grafik Preseti Uygulandı: {meta['title']} ===\n{summary}\n", clear=False, expand=False)
+            else:
+                self.toast(f"Preset zaten aktif: {meta['title']}")
+        except Exception as e:
+            self.toast(f"Preset hatası: {e}")
+
+    def on_save_user_default(self, *_args: Any) -> None:
+        if self.game_proc is not None or self.busy_setup:
+            return
+        try:
+            snap_path, cnt = settings_presets.save_user_default(SETTINGS_INI)
+            self._refresh_default_snap_subtitle()
+            self.toast(f"Varsayılan yedek kaydedildi ({cnt} ayar → {snap_path.name})")
+        except Exception as e:
+            self.toast(f"Yedekleme hatası: {e}")
+
+    def on_restore_user_default(self, *_args: Any) -> None:
+        if self.game_proc is not None or self.busy_setup:
+            return
+        try:
+            changes, src_name = settings_presets.restore_user_default(SETTINGS_INI)
+            self.sync_quick_tweaks_from_ini()
+            self.refresh_health()
+            self.toast(f"Varsayılana dönüldü ({len(changes)} ayar ← {src_name})")
+        except Exception as e:
+            self.toast(f"Geri yükleme hatası: {e}")
+
+    def on_export_settings_ini(self, *_args: Any) -> None:
+        dlg = Gtk.FileDialog(title="Ayarları Dışa Aktar (F10 Uyumlu .ini)")
+        dlg.set_initial_name("larp-settings-export.ini")
+        if SETTINGS_INI.parent.is_dir():
+            dlg.set_initial_folder(Gio.File.new_for_path(str(SETTINGS_INI.parent)))
+        filt = Gtk.FileFilter()
+        filt.set_name("INI Ayar Dosyası (*.ini)")
+        filt.add_pattern("*.ini")
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(filt)
+        dlg.set_filters(filters)
+
+        def done(dialog: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+            try:
+                f = dialog.save_finish(res)
+                if f and f.get_path():
+                    dst = pathlib.Path(f.get_path())
+                    cnt = settings_presets.export_settings_file(dst, ini_path=SETTINGS_INI)
+                    self.toast(f"Dışa aktarıldı: {dst.name} ({cnt} ayar — F10 Import uyumlu)")
+            except GLib.Error:
+                pass
+            except Exception as e:
+                self.toast(f"Dışa aktarma hatası: {e}")
+
+        dlg.save(self, None, done)
+
+    def on_import_settings_ini(self, *_args: Any) -> None:
+        if self.game_proc is not None or self.busy_setup:
+            return
+        dlg = Gtk.FileDialog(title="Ayarları İçe Aktar (larp-settings-export.ini veya settings.ini)")
+        if settings_presets.PRESETS_DIR.is_dir():
+            dlg.set_initial_folder(Gio.File.new_for_path(str(settings_presets.PRESETS_DIR)))
+        filt = Gtk.FileFilter()
+        filt.set_name("INI Ayar Dosyası (*.ini)")
+        filt.add_pattern("*.ini")
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(filt)
+        dlg.set_filters(filters)
+
+        def done(dialog: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+            try:
+                f = dialog.open_finish(res)
+                if f and f.get_path():
+                    src = pathlib.Path(f.get_path())
+                    changes, skipped, fmt = settings_presets.import_settings_file(src, ini_path=SETTINGS_INI)
+                    self._refresh_default_snap_subtitle()
+                    self.sync_quick_tweaks_from_ini()
+                    self.refresh_health()
+                    extra = f", {len(skipped)} atlandı" if skipped else ""
+                    self.toast(f"İçe aktarıldı ({fmt}): {len(changes)} ayar güncellendi{extra}")
+            except GLib.Error:
+                pass
+            except Exception as e:
+                self.toast(f"İçe aktarma hatası: {e}")
+
+        dlg.open(self, None, done)
 
     def on_quick_tweak_changed(self, combo: Adw.ComboRow, _pspec: Any, key: str) -> None:
         if self._syncing_tweaks_ui or self.game_proc is not None or self.busy_setup:
