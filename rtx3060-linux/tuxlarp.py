@@ -315,6 +315,7 @@ def load_config() -> dict[str, Any]:
         "runtime_dir": det_runtime,
         "proton_dir": detect_proton_dir(),
         "lsfg_vk": (pathlib.Path.home() / ".config/lsfg-vk/conf.toml").is_file(),
+        "lsfg_vk_profile": "GTA VI (TuxLARP)",
         "mfg_unlocker": not (pathlib.Path.home() / ".config/lsfg-vk/conf.toml").is_file(),
         "ampere_shader_opt": False,
         "gpu_fast_path": False,
@@ -382,6 +383,29 @@ def check_rebar_mib() -> int | None:
     except Exception:
         pass
     return None
+
+
+def read_lsfg_profiles() -> list[tuple[str, str]]:
+    """Return [(profile_name, display_label)] from ~/.config/lsfg-vk/conf.toml."""
+    conf = pathlib.Path.home() / ".config/lsfg-vk/conf.toml"
+    out: list[tuple[str, str]] = []
+    if conf.is_file():
+        try:
+            import tomllib
+            data = tomllib.loads(conf.read_text(encoding="utf-8"))
+            for prof in data.get("profile", []) or []:
+                name = str(prof.get("name", "")).strip()
+                if not name:
+                    continue
+                mult = prof.get("multiplier", 2)
+                flow = int(round(float(prof.get("flow_scale", 1.0)) * 100))
+                perf = " • Perf" if prof.get("performance_mode") else ""
+                out.append((name, f"{name}  ({mult}× / {flow}%{perf})"))
+        except Exception:
+            pass
+    if not out:
+        out.append(("GTA VI (TuxLARP)", "GTA VI (TuxLARP)  (2× / 100%)"))
+    return out
 
 
 def read_ini_values() -> tuple[dict[str, str], bool]:
@@ -890,6 +914,19 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         self.sw_lsfg.set_active(bool(self.cfg.get("lsfg_vk", False)))
         self.sw_lsfg.connect("notify::active", self.on_switch_changed)
         opt_group.add(self.sw_lsfg)
+
+        self._lsfg_profiles = read_lsfg_profiles()
+        self.lsfg_profile_combo = Adw.ComboRow(
+            title=self.t("row_lsfg_profile_title"),
+            subtitle=self.t("row_lsfg_profile_sub"),
+        )
+        self.lsfg_profile_combo.set_model(Gtk.StringList.new([lbl for _, lbl in self._lsfg_profiles]))
+        saved_lsfg_prof = str(self.cfg.get("lsfg_vk_profile", "GTA VI (TuxLARP)"))
+        lsfg_idx = next((i for i, (n, _) in enumerate(self._lsfg_profiles) if n == saved_lsfg_prof), 0)
+        self.lsfg_profile_combo.set_selected(lsfg_idx)
+        self.lsfg_profile_combo.set_sensitive(self.sw_lsfg.get_active())
+        self.lsfg_profile_combo.connect("notify::selected", self.on_lsfg_profile_changed)
+        opt_group.add(self.lsfg_profile_combo)
 
         self.sw_mfg = Adw.SwitchRow(title=self.t("sw_mfg_title"), subtitle=self.t("sw_mfg_sub"))
         self.sw_mfg.set_active(bool(self.cfg.get("mfg_unlocker", False)) and not self.sw_lsfg.get_active())
@@ -1618,6 +1655,16 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         self.cfg["mode"] = self.selected_mode()
         save_config(self.cfg)
 
+    def selected_lsfg_profile(self) -> str:
+        idx = self.lsfg_profile_combo.get_selected() if hasattr(self, "lsfg_profile_combo") else 0
+        if 0 <= idx < len(self._lsfg_profiles):
+            return self._lsfg_profiles[idx][0]
+        return str(self.cfg.get("lsfg_vk_profile", "GTA VI (TuxLARP)"))
+
+    def on_lsfg_profile_changed(self, *_args: Any) -> None:
+        self.cfg["lsfg_vk_profile"] = self.selected_lsfg_profile()
+        save_config(self.cfg)
+
     def on_switch_changed(self, *_args: Any) -> None:
         if self._syncing_runtime_ui:
             return
@@ -1637,6 +1684,8 @@ class TuxlarpWindow(Adw.ApplicationWindow):
                 self._syncing_runtime_ui = False
         self.cfg["lsfg_vk"] = self.sw_lsfg.get_active()
         self.cfg["mfg_unlocker"] = self.sw_mfg.get_active()
+        if hasattr(self, "lsfg_profile_combo"):
+            self.lsfg_profile_combo.set_sensitive(self.sw_lsfg.get_active())
         self.cfg["ampere_shader_opt"] = self.sw_shader.get_active()
         if self.selected_runtime_profile() != "rc2":
             self.cfg["gpu_fast_path"] = self.sw_fast_path.get_active()
@@ -2103,7 +2152,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         if use_lsfg:
             env["LARP_MFG_UNLOCKER"] = "0"
             env.pop("DISABLE_LSFGVK", None)
-            env["LSFGVK_PROFILE"] = "GTA VI (TuxLARP)"
+            env["LSFGVK_PROFILE"] = self.selected_lsfg_profile()
             lsfg_conf = pathlib.Path.home() / ".config/lsfg-vk/conf.toml"
             if lsfg_conf.is_file():
                 env["LSFGVK_CONFIG"] = str(lsfg_conf)
