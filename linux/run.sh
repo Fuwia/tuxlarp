@@ -205,7 +205,9 @@ if [[ -d "$SHADER_REPLACE_DIR" && -z "${LARP_SHADER_REPLACE:-}" ]]; then
   LARP_SHADER_REPLACE="$(larp_to_wine_path "$SHADER_REPLACE_DIR")"
 fi
 
-export LARP_FRAME_RATE="${LARP_FRAME_RATE:-60}"
+if [[ "${LARP_RESPECT_INI:-0}" != "1" ]]; then
+  export LARP_FRAME_RATE="${LARP_FRAME_RATE:-60}"
+fi
 # Leave LARP_PRELOAD_THREADS unset unless the user chose one so larp's
 # RAM- and UMA-aware worker cap protects 16 GB systems and handhelds (#456, #755).
 export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-$DSTORAGE_DEFAULT}"
@@ -224,13 +226,17 @@ case "$GPU_VENDOR" in
 
     if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll" ]]; then
       export LARP_DLSS_PATH="${LARP_DLSS_PATH:-$(larp_to_wine_path "$LARP_LINUX_DLSS_DIR")}"
-      export LARP_UPSCALER="${LARP_UPSCALER:-dlss}"
-      export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-balanced}"
-      export LARP_REFLEX="${LARP_REFLEX:-boost}"
+      if [[ "${LARP_RESPECT_INI:-0}" != "1" ]]; then
+        export LARP_UPSCALER="${LARP_UPSCALER:-dlss}"
+        export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-balanced}"
+        export LARP_REFLEX="${LARP_REFLEX:-boost}"
+      fi
       dlss_symlinks+=("$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll")
       if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlssg.dll" ]]; then
-        export LARP_FRAME_GENERATION="${LARP_FRAME_GENERATION:-2x}"
-        export LARP_FRAME_GENERATOR="${LARP_FRAME_GENERATOR:-dlss}"
+        if [[ "${LARP_RESPECT_INI:-0}" != "1" ]]; then
+          export LARP_FRAME_GENERATION="${LARP_FRAME_GENERATION:-2x}"
+          export LARP_FRAME_GENERATOR="${LARP_FRAME_GENERATOR:-dlss}"
+        fi
         dlss_symlinks+=("$LARP_LINUX_DLSS_DIR/nvngx_dlssg.dll")
       fi
       if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlssd.dll" ]]; then
@@ -262,7 +268,7 @@ case "$GPU_VENDOR" in
         *) export RADV_EXPERIMENTAL="${RADV_EXPERIMENTAL},transfer_queue" ;;
       esac
     fi
-    if [[ -n "${LARP_FSR_PATH:-}" ]]; then
+    if [[ -n "${LARP_FSR_PATH:-}" && "${LARP_RESPECT_INI:-0}" != "1" ]]; then
       export LARP_UPSCALER="${LARP_UPSCALER:-fsr}"
       export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-balanced}"
     fi

@@ -2601,6 +2601,55 @@ pub fn set_host_nvidia(on: bool) {
     HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether level-0 samples through a point, clamp immediate sampler are read as texel loads
+/// (see [`set_host_point_loads`]).
+static HOST_POINT_LOADS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_point_loads`] as if the host had said so
+    /// (`Some(on)`), whatever [`set_host_point_loads`] said.
+    pub(super) static TEST_HOST_POINT_LOADS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the host reads a 2D sample at level 0 through a point, clamp immediate sampler as
+/// the texel load it amounts to ([`point_load_sampler`], #3249). On NVIDIA under Wine
+/// (vkd3d-proton descriptor heap path), such a sample of R9G9B9E5 lighting sometimes returned
+/// garbage in red and lit wet surfaces red/pink. Known once the host is made.
+pub fn set_host_point_loads(on: bool) {
+    HOST_POINT_LOADS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`set_host_point_loads`].
+pub fn host_point_loads() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_POINT_LOADS.get() {
+        return on;
+    }
+    HOST_POINT_LOADS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Runs `f` with [`host_point_loads`] as `on`, whatever the host said.
+#[cfg(test)]
+pub(super) fn with_host_point_loads<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = TEST_HOST_POINT_LOADS.replace(Some(on));
+    let r = f();
+    TEST_HOST_POINT_LOADS.set(was);
+    r
+}
+
+/// Whether an immediate sampler's words make a sample at level 0 read exactly the texel
+/// `floor(coordinate × size)`, clamped to the edge: point filtering for magnification,
+/// minification and mips (no reduction, no comparison), clamp addressing in u and v, no level
+/// bias and no lower level clamp.
+fn point_load_sampler(words: &[u32]) -> bool {
+    let Some(words) = words.get(..4).and_then(|w| <[u32; 4]>::try_from(w).ok()) else {
+        return false;
+    };
+    let s = super::StaticSampler::from_words(words);
+    s.filter == 0 && s.address[..2] == [3, 3] && s.mip_lod_bias == 0.0 && s.min_lod == 0.0
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_HOST_FLOAT_BITS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
@@ -5703,7 +5752,38 @@ impl<'a> Lower<'a> {
     // title has neither.
     fn f16_narrow(&mut self, f: V) -> V {
         let rtz = self.mode16 == Some(3);
+        if !rtz && crate::native16() {
+            return self.f16_bits_native(f);
+        }
         self.f16_bits(f, rtz)
+    }
+
+    /// [`Self::f16_bits`] to nearest even by the host's `fptrunc` (`LARP_SHADER_NATIVE16`): the
+    /// same bits, the NaN still made here (the host's NaN payload is its own).
+    fn f16_bits_native(&mut self, f: V) -> V {
+        let c = self.cur;
+        let x = self.as_int(f);
+        let fl = self.as_float(x);
+        let (half, i16t, i32t) = (self.s.m.half(), self.s.m.int(16), self.s.t.i32);
+        let h = self.s.m.cast(c, Cast::FpTrunc, fl, half);
+        let b = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+        let r = self.s.m.cast(c, Cast::ZExt, b, i32t);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k13, k16) = (k(self, 13), k(self, 16));
+        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+        let m = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, t, m);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        let infinity = k(self, 0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let nan = self.s.m.bin(c, Bin::Or, nan, sign);
+        self.s.flags |= flags::LOW_PRECISION | flags::NATIVE_LOW_PRECISION;
+        self.s.m.select(c, is_nan, nan, r)
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
@@ -14199,8 +14279,23 @@ impl<'a> Lower<'a> {
                     l.as_float(bias)
                 })
             };
+            // A 2D sample at level 0 through a point, clamp immediate sampler, read as the texel
+            // load it amounts to on hosts that ask for that ([`host_point_loads`]). Kind 2 is a
+            // plain 2D view (2D arrays are kind 7), so the load takes no slice.
+            let point_load = op == 62
+                && host_point_loads()
+                && kind == 2
+                && !offset_word
+                && shs.len() == 1
+                && matches!(ss, Source::Constant(words) if point_load_sampler(words))
+                && (name == "image_sample_lz"
+                    || name == "image_sample_l"
+                        && addr_packed(self, coord_base, coords)
+                            .is_ok_and(|x| self.s.m.int_value(x) == Some(0)));
+            // The texel load made in its place.
+            let mut loaded = None;
             // The operation and its opcode, or none where the reads are made here (a gather at a
-            // level).
+            // level, a point sample read as a load).
             let call: Option<(&'static str, u32)> = match op {
                 // A compute program: the console runs it in whole-quad mode and its sampler takes
                 // the derivatives from the lanes of each quad (lanes 4k..4k+3, in the order top
@@ -14349,6 +14444,39 @@ impl<'a> Lower<'a> {
                     };
                     Some((name, op))
                 }
+                62 if point_load => {
+                    // The texel the sampler reads: floor(coordinate × size) of level 0, past
+                    // the edge the edge's (clamp). A coordinate that is not a number reads
+                    // texel 0 (the maximum with 0 is 0).
+                    let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+                    let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                    let level = self.s.m.i32(0);
+                    let d = self
+                        .s
+                        .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, level]);
+                    let zero = self.s.m.f32(0);
+                    let one = self.s.m.f32(1.0f32.to_bits());
+                    let mut at = [iu; 2];
+                    for (k, slot) in at.iter_mut().enumerate() {
+                        let n = self.s.m.extract(c, d, k as u32);
+                        let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
+                        let last = self.s.m.bin(c, Bin::Sub, n, one);
+                        let t = self.s.m.bin(c, Bin::Mul, cs[k], n);
+                        let t = self.unary(27, t); // round down
+                        let t = self.binary(35, t, zero); // maximum
+                        let t = self.binary(36, t, last); // minimum
+                        *slot = self.s.m.cast(c, Cast::FpToSi, t, i32t);
+                    }
+                    loaded = Some(self.s.op(
+                        c,
+                        "textureLoad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        66,
+                        &[h, level, at[0], at[1], iu, iu, iu, iu],
+                    ));
+                    None
+                }
                 62 => {
                     let lod = if cube_lod0 {
                         self.s.m.f32(0)
@@ -14453,7 +14581,7 @@ impl<'a> Lower<'a> {
                     }
                     rs
                 }
-                None => Vec::new(),
+                None => loaded.into_iter().collect(),
             }
         } else {
             let mut cs = vec![iu; 3];
@@ -16605,6 +16733,11 @@ mod image_tests {
     }
 
     fn emit_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Vec<u8> {
+        emit_image_cs_with(&[], load, body)
+    }
+
+    /// As [`emit_image_load_cs_with`], with `prelude` before the image instruction `image`.
+    fn emit_image_cs_with(prelude: &[u32], image: [u32; 2], body: &[u32]) -> Vec<u8> {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -16614,7 +16747,8 @@ mod image_tests {
         for i in 0..4u8 {
             words.push(vop1(0x001, i + 1, i as u16));
         }
-        words.extend_from_slice(&load);
+        words.extend_from_slice(prelude);
+        words.extend_from_slice(&image);
         words.extend_from_slice(body);
         words.extend_from_slice(&buffer_store_dword(0, 8, 0));
         words.push(S_ENDPGM);
@@ -17054,6 +17188,74 @@ mod image_tests {
         let names = dxil_names(&emit_image_load_cs(&and_or_body));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    /// `image_sample_lz` of a 2D image: `vdata`, coordinates at `vaddr`, the image at `srsrc`,
+    /// the sampler at `ssamp`.
+    const fn image_sample_lz_2d(vdata: u8, vaddr: u8, srsrc: u8, ssamp: u8, dmask: u8) -> [u32; 2] {
+        [
+            0x3C << 26 | 0x27 << 18 | (dmask as u32 & 0xF) << 8 | 1 << 3,
+            ((ssamp as u32 >> 2) & 0x1F) << 21
+                | ((srsrc as u32 >> 2) & 0x1F) << 16
+                | (vdata as u32) << 8
+                | vaddr as u32,
+        ]
+    }
+
+    /// An immediate sampler in s[24:27]: its four words, each an `s_mov_b32` of a literal.
+    fn immediate_sampler(words: [u32; 4]) -> Vec<u32> {
+        (0..4u8).flat_map(|k| [s_mov_b32(24 + k, 0xFF), words[k as usize]]).collect()
+    }
+
+    /// Clamp in u, v and w (the console's clamp to the last texel), point filtering, no mips.
+    const POINT_CLAMP: [u32; 4] = [2 | 2 << 3 | 2 << 6, 0, 0, 0];
+    /// The same with linear magnification and minification.
+    const LINEAR_CLAMP: [u32; 4] = [2 | 2 << 3 | 2 << 6, 0, 1 << 20 | 1 << 22, 0];
+
+    /// The functions a compute program's `image_sample_lz` of `sampler` is lowered to, with
+    /// [`super::host_point_loads`] as `point_loads`.
+    fn sample_lz_names(sampler: [u32; 4], point_loads: bool) -> Vec<String> {
+        super::with_host_point_loads(point_loads, || {
+            dxil_names(&emit_image_cs_with(
+                &immediate_sampler(sampler),
+                image_sample_lz_2d(5, 1, 16, 24, 1),
+                &[vop1(0x001, 0, 256 + 5)],
+            ))
+        })
+    }
+
+    #[test]
+    fn point_sample_is_a_texel_load_where_the_host_asks() {
+        let names = sample_lz_names(POINT_CLAMP, true);
+        assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+        assert!(names.iter().any(|n| n == "dx.op.getDimensions"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.sampleLevel.f32"), "{names:?}");
+    }
+
+    #[test]
+    fn point_sample_stays_a_sample_elsewhere() {
+        let names = sample_lz_names(POINT_CLAMP, false);
+        assert!(names.iter().any(|n| n == "dx.op.sampleLevel.f32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+    }
+
+    #[test]
+    fn linear_sample_stays_a_sample_where_the_host_asks() {
+        let names = sample_lz_names(LINEAR_CLAMP, true);
+        assert!(names.iter().any(|n| n == "dx.op.sampleLevel.f32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+    }
+
+    #[test]
+    fn point_load_sampler_takes_only_point_clamp_level_zero() {
+        assert!(super::point_load_sampler(&POINT_CLAMP));
+        assert!(!super::point_load_sampler(&LINEAR_CLAMP));
+        assert!(!super::point_load_sampler(&[2 << 3 | 2 << 6, 0, 0, 0]));
+        assert!(!super::point_load_sampler(&[POINT_CLAMP[0], 0, 256, 0]));
+        assert!(super::point_load_sampler(&[POINT_CLAMP[0], 12 << 8 << 12, 1 << 26, 0]));
+        assert!(!super::point_load_sampler(&[POINT_CLAMP[0], 1 << 8 | 12 << 8 << 12, 1 << 26, 0]));
+        assert!(!super::point_load_sampler(&[POINT_CLAMP[0] | 1 << 29, 0, 0, 0]));
+        assert!(!super::point_load_sampler(&POINT_CLAMP[..3]));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# LARP rtx3060-linux (Build v3) — DLSS Balanced (1120x624 -> 1920x1080) başlatıcı
+# LARP rtx3060-linux (v1.3.0-linux-rc.1 / Build v5) — DLSS Balanced (1120x624 -> 1920x1080) başlatıcı
 # Yoğun kavşaklarda ekstra FPS payı isteyenler için tek komutluk alternatif.
 # Kullanım:
 #   ./rtx3060-linux/launch-balanced.sh "/yol/Grand Theft Auto VI/game/game_scarlett_master.exe"
@@ -12,6 +12,7 @@ REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd -P)
 GAME_EXE="${1:-${GAME_EXE:-}}"
 if [[ -z "$GAME_EXE" || ! -f "$GAME_EXE" ]]; then
     echo "Kullanım: $0 \"/yol/game_scarlett_master.exe\" [ek run.sh argümanları]" >&2
+    echo "Veya ortam değişkeni ile: GAME_EXE=\"/yol/game_scarlett_master.exe\" $0" >&2
     exit 1
 fi
 if [[ $# -ge 1 ]]; then
@@ -31,6 +32,7 @@ set -a
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/profile-rtx3060-16gb.env"
 set +a
+export LARP_RESPECT_INI="${LARP_RESPECT_INI:-1}"
 
 RUNTIME_DIR="${LARP_RUNTIME_DIR:-$REPO_ROOT}"
 if [[ -d "$RUNTIME_DIR/bin/dlss" && -z "${LARP_LINUX_DLSS_DIR:-}" ]]; then

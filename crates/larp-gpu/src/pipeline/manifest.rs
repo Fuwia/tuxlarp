@@ -471,6 +471,7 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     hash.update(&[
         u8::from(larp_shader::emit::host_uses_wave32()),
         u8::from(larp_shader::emit::host_reads_cube_at_level0()),
+        u8::from(larp_shader::emit::host_point_loads()),
         u8::from(larp_shader::emit::w32_barrier_opt()),
     ]);
     // `LARP_HOST_FLOAT`: the shader cache hashes it, so a warm entry made

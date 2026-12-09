@@ -84,6 +84,7 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::loop_exit()),
             u8::from(larp_shader::emit::join_edges()),
             u8::from(larp_shader::emit::host_reads_cube_at_level0()),
+            u8::from(larp_shader::emit::host_point_loads()),
             u8::from(larp_shader::emit::w32_barrier_opt()),
         ]);
         // And whether functions return from one block (under Wine).

@@ -3,11 +3,16 @@
 
 Features:
 - Launch GTA VI (Series S via LARP) in DLSS Quality (1280x720), Balanced (1120x624),
-  or Performance (960x544) while keeping F10 unlocked and avoiding live RC.2 #3064 resets.
-- One-click Auto-Setup: downloads & SHA-256-verifies official LARP v1.2.6-linux-rc.2
-  runtime assets (DLSS / Streamline / MFG DLLs + linux/run.sh), links DLSS DLLs,
-  overlays locally compiled Build v3 larp.exe + shader-replace DXILs, and applies
-  the verified RTX 3060 settings.ini profile (with automatic backup + restore).
+  or Performance (960x544) with LARP_RESPECT_INI=1 so settings.ini & F10 stay unlocked
+  while avoiding live #3064 mid-game resets.
+- Runtime Version Switcher: 1-click toggle between v1.3.0-rc.1 Build v5 (new) and
+  v1.2.6-rc.2 Build v3 (old backup), or any custom runtime folder.
+- Opt-in NVIDIA Ampere GPU Fast-Path toggle (LARP_HOST_FLOAT=1 + LARP_SHADER_NATIVE16=1)
+  using v1.3.0's isolated scoped cache (~7.5 GB separate cache; default cache stays intact).
+- One-click Auto-Setup: downloads & SHA-256-verifies official LARP v1.3.0-linux-rc.1
+  FULL runtime assets (DLSS / Streamline / MFG DLLs + linux/run.sh), atomically overlays
+  locally compiled Build v5 larp.exe + shader-replace DXILs + fixed linux/run.sh, and
+  applies the verified RTX 3060 settings.ini profile (with automatic backup + restore).
 - Live hardware/runtime health checks (ReBAR BAR1, GE-Proton11-17+, DLLs, settings.ini),
   one-click 16 GB RAM/zram/NVMe tuning via pkexec, and post-session analyze-run.py summary.
 """
@@ -46,9 +51,19 @@ LARP_DATA_DIR = pathlib.Path.home() / ".local" / "share" / "larp"
 SETTINGS_INI = LARP_DATA_DIR / "data" / "7952987A" / "settings.ini"
 PLAY_LOG = LARP_DATA_DIR / "play.log"
 
-RC2_RELEASE_BASE = "https://github.com/larpcity/larp/releases/download/v1.2.6-linux-rc.2"
-RC2_FULL_ZIP = "larp-v1.2.6-linux-rc.2-linux-FULL.zip"
-RC2_SHA256_TXT = "sha256.txt"
+V130_RELEASE_BASE = "https://github.com/larpcity/larp/releases/download/v1.3.0-linux-rc.1"
+V130_FULL_ZIP = "larp-v1.3.0-linux-rc.1-linux-FULL.zip"
+V130_FULL_ZIP_SHA256 = "188635e022ecaf763aa71d76ed272aac515723ae9dcdf79df28dac782daf9bdf"
+V130_SHA256_TXT = "sha256.txt"
+
+V130_RUNTIME_CANDIDATE = REPO_ROOT.parent / "v130-3060linux-runtime"
+RC2_RUNTIME_CANDIDATE = REPO_ROOT.parent / "rc2-3060linux-runtime"
+
+RUNTIME_PROFILES: list[tuple[str, str, str]] = [
+    ("v130", "v1.3.0-rc.1 — Build v5 (Yeni)", "Önerilen (10 yeni PR, Native FP, F10 düzeltmesi)"),
+    ("rc2", "v1.2.6-rc.2 — Build v3 (Eski Yedek)", "Tek tıkla eski kararlı sürüme dönüş"),
+    ("custom", "Özel Runtime Klasörü", "Aşağıdaki klasör seçiciden belirlenen yol"),
+]
 
 DLSS_MODES: list[tuple[str, str, str]] = [
     ("quality", "DLSS Quality — 1280×720 → 1080p", "En net görüntü (önerilen)"),
@@ -56,12 +71,12 @@ DLSS_MODES: list[tuple[str, str, str]] = [
     ("performance", "DLSS Performance — 960×544 → 1080p", "En yüksek temel FPS"),
 ]
 
-# Updated replacement shaders from Build v2 + v3 (34 total)
+# Updated replacement shaders from Build v2 + v3/v4/v5 (34 total)
 CUSTOM_DXIL_HASHES = [
     # Build v2: shadow fixes (#3121, #2941, #3096, #3958)
     "002e93a6cc2aa355", "07c93bfb77fecebb", "0e64f14fae060d04", "191ecaed66eea3b1",
     "96ccb14ef981fd85", "b1eb5db361c10621", "c07823591d4c66c0", "dbdbf36298727135",
-    # Build v3: RT force-opaque, atomic strip, ScreenProbes & QuadReadLaneAt fixes (#3813, #995, #521)
+    # Build v3+: RT force-opaque, atomic strip, ScreenProbes & QuadReadLaneAt fixes (#3813, #995, #521)
     "08e50a381bf0a55d", "0f9382de73901605", "0fa0a1fcb90a8d21", "17829ac71aab4e8d",
     "2561af9577c47289", "306e8053bb5c7b83", "3592426e3e9142d8", "36f04a4ed0ad1d9b",
     "381ef16494cc782d", "3adb6fc86da11a5b", "3d121c93c7f9a057", "41d9434155880e8a",
@@ -70,6 +85,14 @@ CUSTOM_DXIL_HASHES = [
     "be59cd593738e557", "ca91c1392fd098a4", "d5f6125b52723fc9", "e8c962358d862e3f",
     "f22a76fcb967ee59", "f76abe011ea678b3",
 ]
+
+
+def atomic_copy(src: pathlib.Path, dst: pathlib.Path) -> None:
+    """Atomically replace dst so a running Wine/larp.exe process is never broken."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".new")
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
 
 
 def detect_game_exe() -> str:
@@ -84,20 +107,42 @@ def detect_game_exe() -> str:
     return ""
 
 
-def detect_runtime_dir() -> str:
-    candidates = [
-        REPO_ROOT.parent / "rc2-3060linux-runtime",
-        REPO_ROOT / "runtime",
-        DEFAULT_RUNTIME_DIR,
-        REPO_ROOT,
-    ]
-    for p in candidates:
+def runtime_dir_for_profile(profile: str, fallback: str = "") -> str:
+    if profile == "v130":
+        if V130_RUNTIME_CANDIDATE.is_dir():
+            return str(V130_RUNTIME_CANDIDATE)
+        return str(DEFAULT_RUNTIME_DIR)
+    if profile == "rc2":
+        return str(RC2_RUNTIME_CANDIDATE)
+    return fallback or str(DEFAULT_RUNTIME_DIR)
+
+
+def infer_runtime_profile(path_str: str) -> str:
+    if not path_str:
+        return "v130"
+    p = pathlib.Path(path_str)
+    if p == V130_RUNTIME_CANDIDATE or p == DEFAULT_RUNTIME_DIR or "v130" in p.name:
+        return "v130"
+    if p == RC2_RUNTIME_CANDIDATE or "rc2-3060linux" in p.name:
+        return "rc2"
+    return "custom"
+
+
+def detect_runtime_dir() -> tuple[str, str]:
+    for profile, p in (
+        ("v130", V130_RUNTIME_CANDIDATE),
+        ("v130", REPO_ROOT / "runtime"),
+        ("v130", DEFAULT_RUNTIME_DIR),
+        ("rc2", RC2_RUNTIME_CANDIDATE),
+        ("custom", REPO_ROOT),
+    ):
         if (p / "bin" / "larp.exe").is_file() and (p / "linux" / "run.sh").is_file():
-            return str(p)
-    # Prefer existing sibling runtime if it exists, else user data dir
-    if (REPO_ROOT.parent / "rc2-3060linux-runtime").is_dir():
-        return str(REPO_ROOT.parent / "rc2-3060linux-runtime")
-    return str(DEFAULT_RUNTIME_DIR)
+            return profile, str(p)
+    if V130_RUNTIME_CANDIDATE.is_dir():
+        return "v130", str(V130_RUNTIME_CANDIDATE)
+    if RC2_RUNTIME_CANDIDATE.is_dir():
+        return "rc2", str(RC2_RUNTIME_CANDIDATE)
+    return "v130", str(DEFAULT_RUNTIME_DIR)
 
 
 def detect_proton_dir() -> str:
@@ -121,13 +166,16 @@ def detect_proton_dir() -> str:
 
 
 def load_config() -> dict[str, Any]:
+    det_profile, det_runtime = detect_runtime_dir()
     defaults: dict[str, Any] = {
         "mode": "quality",
+        "runtime_profile": det_profile,
         "game_exe": detect_game_exe(),
-        "runtime_dir": detect_runtime_dir(),
+        "runtime_dir": det_runtime,
         "proton_dir": detect_proton_dir(),
         "mfg_unlocker": True,
         "ampere_shader_opt": True,
+        "gpu_fast_path": False,
         "ram16_guard": True,
         "prep_profile": True,
     }
@@ -135,14 +183,21 @@ def load_config() -> dict[str, Any]:
         try:
             saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
             if isinstance(saved, dict):
+                had_profile = "runtime_profile" in saved
                 defaults.update(saved)
+                # Smooth migration from Build v3 config: default to v1.3.0 Build v5 when present
+                if not had_profile and V130_RUNTIME_CANDIDATE.is_dir():
+                    defaults["runtime_profile"] = "v130"
+                    defaults["runtime_dir"] = str(V130_RUNTIME_CANDIDATE)
+                elif not had_profile:
+                    defaults["runtime_profile"] = infer_runtime_profile(str(defaults.get("runtime_dir", "")))
         except Exception:
             pass
     # Fill empty paths with fresh auto-detection
     if not defaults.get("game_exe"):
         defaults["game_exe"] = detect_game_exe()
     if not defaults.get("runtime_dir"):
-        defaults["runtime_dir"] = detect_runtime_dir()
+        defaults["runtime_profile"], defaults["runtime_dir"] = det_profile, det_runtime
     if not defaults.get("proton_dir"):
         defaults["proton_dir"] = detect_proton_dir()
     return defaults
@@ -206,12 +261,13 @@ def status_icon(level: str) -> Gtk.Image:
 class TuxlarpWindow(Adw.ApplicationWindow):
     def __init__(self, app: Adw.Application) -> None:
         super().__init__(application=app, title=APP_TITLE)
-        self.set_default_size(680, 780)
+        self.set_default_size(700, 820)
         self.cfg = load_config()
         self.game_proc: subprocess.Popen[bytes] | None = None
         self.busy_setup = False
+        self._syncing_runtime_ui = False
 
-        # Root layout: ToastOverlay -> ToolbarView -> HeaderBar + ScrolledWindow(PreferencesPage)
+        # Root layout: ToastOverlay -> ToolbarView -> HeaderBar + PreferencesPage
         self.toast_overlay = Adw.ToastOverlay()
         self.set_content(self.toast_overlay)
 
@@ -219,7 +275,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         self.toast_overlay.set_child(toolbar)
 
         header = Adw.HeaderBar()
-        title_widget = Adw.WindowTitle(title=APP_TITLE, subtitle="RTX 3060 12 GB • Linux Optimize Başlatıcı")
+        title_widget = Adw.WindowTitle(title=APP_TITLE, subtitle="RTX 3060 12 GB • v1.3.0-rc.1 Build v5")
         header.set_title_widget(title_widget)
 
         refresh_btn = Gtk.Button.new_from_icon_name("view-refresh-symbolic")
@@ -235,9 +291,20 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         # ── 1) Quick Launch Group ────────────────────────────────────────────
         launch_group = Adw.PreferencesGroup(
             title="Hızlı Başlatma",
-            description="DLSS modunu seçip doğrudan başlatın. Oyun içi F10 menüsü açık kalır; canlı DLSS değişimi yapmayın (#3064).",
+            description="Runtime sürümünü ve DLSS modunu seçip doğrudan başlatın. LARP_RESPECT_INI=1 ile F10 menüsü kilitsizdir; oyun içi canlı DLSS değişimi yapmayın (#3064).",
         )
         page.add(launch_group)
+
+        self.runtime_combo = Adw.ComboRow(
+            title="Runtime Sürümü",
+            subtitle="Yeni Build v5 ile eski yedek Build v3 arasında tek tıkla geçiş",
+        )
+        rt_strings = Gtk.StringList.new([f"{label}  ({hint})" for _, label, hint in RUNTIME_PROFILES])
+        self.runtime_combo.set_model(rt_strings)
+        rt_idx = next((i for i, (k, _, _) in enumerate(RUNTIME_PROFILES) if k == self.cfg.get("runtime_profile")), 0)
+        self.runtime_combo.set_selected(rt_idx)
+        self.runtime_combo.connect("notify::selected", self.on_runtime_profile_changed)
+        launch_group.add(self.runtime_combo)
 
         self.mode_combo = Adw.ComboRow(title="DLSS Çözünürlük Modu", subtitle="Başlatmadan önce settings.ini'ye otomatik işlenir")
         mode_strings = Gtk.StringList.new([f"{label}  ({hint})" for _, label, hint in DLSS_MODES])
@@ -261,7 +328,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
 
         self.setup_btn = Gtk.Button(label="Otomatik Kur / Onar")
         self.setup_btn.add_css_class("pill")
-        self.setup_btn.set_tooltip_text("Resmî RC.2 DLL'lerini (DLSS/Streamline/MFG), özel larp.exe + shader'ları ve settings.ini profilini otomatik kurar")
+        self.setup_btn.set_tooltip_text("Resmî v1.3.0-linux-rc.1 DLL'lerini (DLSS/Streamline/MFG), özel Build v5 larp.exe + shader'ları ve settings.ini profilini otomatik kurar")
         self.setup_btn.connect("clicked", self.on_auto_setup_clicked)
         btn_box.append(self.setup_btn)
 
@@ -317,6 +384,14 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         self.sw_shader.set_active(bool(self.cfg.get("ampere_shader_opt", True)))
         self.sw_shader.connect("notify::active", self.on_switch_changed)
         opt_group.add(self.sw_shader)
+
+        self.sw_fast_path = Adw.SwitchRow(
+            title="NVIDIA Ampere GPU Fast-Path (HOST_FLOAT + NATIVE16)",
+            subtitle="LARP_HOST_FLOAT=1 + LARP_SHADER_NATIVE16=1 — İlk açılışta varsayılan önbelleği silmeden ayrı ~7,5 GB hızlı yol önbelleği oluşturur",
+        )
+        self.sw_fast_path.set_active(bool(self.cfg.get("gpu_fast_path", False)))
+        self.sw_fast_path.connect("notify::active", self.on_switch_changed)
+        opt_group.add(self.sw_fast_path)
 
         self.sw_ram = Adw.SwitchRow(
             title="16 GB RAM + Ryzen 5 3600 Akıcılık Profili",
@@ -435,11 +510,28 @@ class TuxlarpWindow(Adw.ApplicationWindow):
 
         GLib.idle_add(_do)
 
+    def selected_runtime_profile(self) -> str:
+        idx = self.runtime_combo.get_selected()
+        if 0 <= idx < len(RUNTIME_PROFILES):
+            return RUNTIME_PROFILES[idx][0]
+        return "v130"
+
     def selected_mode(self) -> str:
         idx = self.mode_combo.get_selected()
         if 0 <= idx < len(DLSS_MODES):
             return DLSS_MODES[idx][0]
         return "quality"
+
+    def on_runtime_profile_changed(self, *_args: Any) -> None:
+        if self._syncing_runtime_ui:
+            return
+        prof = self.selected_runtime_profile()
+        self.cfg["runtime_profile"] = prof
+        if prof in ("v130", "rc2"):
+            self.cfg["runtime_dir"] = runtime_dir_for_profile(prof, self.cfg.get("runtime_dir", ""))
+            self.row_runtime.set_subtitle(self.cfg["runtime_dir"])
+        save_config(self.cfg)
+        self.refresh_health()
 
     def on_mode_changed(self, *_args: Any) -> None:
         self.cfg["mode"] = self.selected_mode()
@@ -448,6 +540,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
     def on_switch_changed(self, *_args: Any) -> None:
         self.cfg["mfg_unlocker"] = self.sw_mfg.get_active()
         self.cfg["ampere_shader_opt"] = self.sw_shader.get_active()
+        self.cfg["gpu_fast_path"] = self.sw_fast_path.get_active()
         self.cfg["ram16_guard"] = self.sw_ram.get_active()
         self.cfg["prep_profile"] = self.sw_prof.get_active()
         save_config(self.cfg)
@@ -481,9 +574,18 @@ class TuxlarpWindow(Adw.ApplicationWindow):
             try:
                 f = dialog.select_folder_finish(res)
                 if f and f.get_path():
-                    self.cfg["runtime_dir"] = f.get_path()
+                    chosen = f.get_path()
+                    prof = infer_runtime_profile(chosen)
+                    self.cfg["runtime_dir"] = chosen
+                    self.cfg["runtime_profile"] = prof
                     save_config(self.cfg)
-                    self.row_runtime.set_subtitle(self.cfg["runtime_dir"])
+                    self.row_runtime.set_subtitle(chosen)
+                    self._syncing_runtime_ui = True
+                    try:
+                        idx = next((i for i, (k, _, _) in enumerate(RUNTIME_PROFILES) if k == prof), 2)
+                        self.runtime_combo.set_selected(idx)
+                    finally:
+                        self._syncing_runtime_ui = False
                     self.refresh_health()
             except GLib.Error:
                 pass
@@ -554,9 +656,12 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         run_sh = rt / "linux/run.sh"
         if exe.is_file() and shadow_dxil.is_file() and run_sh.is_file():
             mb = exe.stat().st_size / (1024 * 1024)
-            self._set_row_status(self.row_binary, "ok", f"Hazır — larp.exe ({mb:.1f} MiB) + shader-replace + linux/run.sh")
+            prof_tag = "v1.3.0 Build v5" if self.selected_runtime_profile() == "v130" else (
+                "v1.2.6-rc.2 Build v3 Yedek" if self.selected_runtime_profile() == "rc2" else rt.name
+            )
+            self._set_row_status(self.row_binary, "ok", f"Hazır ({prof_tag}) — larp.exe ({mb:.1f} MiB) + shader-replace + linux/run.sh")
         else:
-            self._set_row_status(self.row_binary, "err", "Eksik — 'Otomatik Kur' ile RC.2 runtime + Build v3 yerleştirin")
+            self._set_row_status(self.row_binary, "err", "Eksik — 'Otomatik Kur' ile v1.3.0-rc.1 runtime + Build v5 yerleştirin")
 
         # 5) settings.ini
         cur_mode, has_bak = read_ini_mode()
@@ -625,6 +730,9 @@ class TuxlarpWindow(Adw.ApplicationWindow):
     def on_auto_setup_clicked(self, *_args: Any) -> None:
         if self.busy_setup:
             return
+        if self.selected_runtime_profile() == "rc2":
+            self.toast("Eski Build v3 yedeği korunur; Otomatik Kur için 'v1.3.0-rc.1 — Build v5' seçin")
+            return
         self.busy_setup = True
         self.setup_btn.set_sensitive(False)
         self.launch_btn.set_sensitive(False)
@@ -642,7 +750,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
 
         def worker() -> None:
             try:
-                self.append_log(f"=== Tuxlarp Otomatik Kurulum ===\nHedef runtime: {rt}\n\n", clear=True)
+                self.append_log(f"=== Tuxlarp Otomatik Kurulum (v1.3.0-linux-rc.1 / Build v5) ===\nHedef runtime: {rt}\n\n", clear=True)
                 rt.mkdir(parents=True, exist_ok=True)
 
                 need_full_pack = not (
@@ -653,19 +761,23 @@ class TuxlarpWindow(Adw.ApplicationWindow):
                 )
 
                 if need_full_pack:
-                    self.append_log("1/4) Resmî LARP v1.2.6-linux-rc.2 paketi (DLSS/Streamline/MFG/FSR) indiriliyor...\n")
+                    self.append_log("1/4) Resmî LARP v1.3.0-linux-rc.1 FULL paketi (DLSS/Streamline/MFG/FSR) indiriliyor...\n")
                     with tempfile.TemporaryDirectory(prefix="tuxlarp-") as td:
                         tmp = pathlib.Path(td)
-                        sha_path = tmp / RC2_SHA256_TXT
-                        zip_path = tmp / RC2_FULL_ZIP
-                        urllib.request.urlretrieve(f"{RC2_RELEASE_BASE}/{RC2_SHA256_TXT}", sha_path)
-                        expected_sha = None
-                        for line in sha_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-                            if RC2_FULL_ZIP in line:
-                                expected_sha = line.strip().split()[0].lower()
-                                break
-                        self.append_log(f"    İndiriliyor: {RC2_FULL_ZIP} (~127 MiB)...\n")
-                        urllib.request.urlretrieve(f"{RC2_RELEASE_BASE}/{RC2_FULL_ZIP}", zip_path)
+                        zip_path = tmp / V130_FULL_ZIP
+                        expected_sha = V130_FULL_ZIP_SHA256
+                        # Also try release sha256.txt if published, else fall back to pinned release digest
+                        try:
+                            sha_path = tmp / V130_SHA256_TXT
+                            urllib.request.urlretrieve(f"{V130_RELEASE_BASE}/{V130_SHA256_TXT}", sha_path)
+                            for line in sha_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                                if V130_FULL_ZIP in line:
+                                    expected_sha = line.strip().split()[0].lower()
+                                    break
+                        except Exception:
+                            pass
+                        self.append_log(f"    İndiriliyor: {V130_FULL_ZIP} (~127 MiB)...\n")
+                        urllib.request.urlretrieve(f"{V130_RELEASE_BASE}/{V130_FULL_ZIP}", zip_path)
                         h = hashlib.sha256()
                         with zip_path.open("rb") as f:
                             for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -675,7 +787,6 @@ class TuxlarpWindow(Adw.ApplicationWindow):
                             raise RuntimeError(f"SHA-256 uyuşmazlığı! Beklenen {expected_sha}, gelen {got_sha}")
                         self.append_log(f"    SHA-256 doğrulandı: {got_sha[:16]}…\n    Açılıyor…\n")
                         with zipfile.ZipFile(zip_path) as zf:
-                            # Flatten optional single top-level directory if zip wraps files
                             names = zf.namelist()
                             top_dirs = {n.split("/", 1)[0] for n in names if "/" in n}
                             strip_prefix = ""
@@ -689,13 +800,15 @@ class TuxlarpWindow(Adw.ApplicationWindow):
                                     continue
                                 dest = rt / rel
                                 dest.parent.mkdir(parents=True, exist_ok=True)
-                                with zf.open(info) as src, dest.open("wb") as dst:
+                                tmp_dest = dest.with_name(dest.name + ".new")
+                                with zf.open(info) as src, tmp_dest.open("wb") as dst:
                                     shutil.copyfileobj(src, dst)
+                                os.replace(tmp_dest, dest)
                         for sh in (rt / "linux").glob("*.sh"):
                             sh.chmod(sh.stat().st_mode | 0o111)
-                    self.append_log("    Resmî RC.2 runtime & DLL'ler yerleştirildi.\n")
+                    self.append_log("    Resmî v1.3.0-linux-rc.1 runtime & DLL'ler yerleştirildi.\n")
                 else:
-                    self.append_log("1/4) Resmî RC.2 DLL'leri (DLSS/Streamline/MFG) zaten mevcut — atlandı.\n")
+                    self.append_log("1/4) Resmî DLL'ler (DLSS/Streamline/MFG) zaten mevcut — atlandı.\n")
 
                 # Step 2: Link/copy DLSS DLLs into ~/.local/share/larp/dlss too
                 dlss_src = rt / "bin/dlss"
@@ -711,11 +824,15 @@ class TuxlarpWindow(Adw.ApplicationWindow):
                             linked += 1
                     self.append_log(f"2/4) ~/.local/share/larp/dlss kontrol edildi ({linked} yeni DLL kopyalandı).\n")
 
-                # Step 3: Overlay locally compiled Build v3 larp.exe + updated DXILs if present
+                # Step 3: Atomically overlay locally compiled Build v5 larp.exe + updated DXILs + fixed linux/run.sh
                 built_exe = REPO_ROOT / "target/x86_64-pc-windows-msvc/release/larp.exe"
                 built_shaders = REPO_ROOT / "target/shader-replace"
+                repo_run_sh = REPO_ROOT / "linux/run.sh"
+                if repo_run_sh.is_file() and (rt / "linux").is_dir():
+                    atomic_copy(repo_run_sh, rt / "linux/run.sh")
+                    (rt / "linux/run.sh").chmod((rt / "linux/run.sh").stat().st_mode | 0o111)
                 if built_exe.is_file():
-                    shutil.copy2(built_exe, rt / "bin/larp.exe")
+                    atomic_copy(built_exe, rt / "bin/larp.exe")
                     copied_dxil = 0
                     if built_shaders.is_dir():
                         for h in CUSTOM_DXIL_HASHES:
@@ -723,10 +840,9 @@ class TuxlarpWindow(Adw.ApplicationWindow):
                                 src = built_shaders / sub / f"{h}.compute.dxil"
                                 if src.is_file():
                                     dst = rt / "bin/shader-replace" / sub / f"{h}.compute.dxil"
-                                    dst.parent.mkdir(parents=True, exist_ok=True)
-                                    shutil.copy2(src, dst)
+                                    atomic_copy(src, dst)
                                     copied_dxil += 1
-                    self.append_log(f"3/4) Özel Build v3 larp.exe ve {copied_dxil} güncellenmiş gölge/RT DXIL dosyası kopyalandı.\n")
+                    self.append_log(f"3/4) Özel Build v5 larp.exe, {copied_dxil} güncellenmiş gölge/RT DXIL ve F10-uyumlu linux/run.sh atomik olarak yerleştirildi.\n")
                 else:
                     self.append_log("3/4) Yerel derlenmiş target/.../larp.exe bulunamadı (mevcut bin/larp.exe korundu; derlemek için 'bash linux/build.sh').\n")
 
@@ -765,6 +881,8 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         # Base verified profile from profile-rtx3060-16gb.env
         env.update(parse_env_file(SCRIPT_DIR / "profile-rtx3060-16gb.env"))
 
+        # Keep settings.ini & F10 unlocked in linux/run.sh
+        env["LARP_RESPECT_INI"] = "1"
         env["PROTONPATH"] = str(proton)
         if (rt / "bin/dlss").is_dir():
             env["LARP_LINUX_DLSS_DIR"] = str(rt / "bin/dlss")
@@ -785,6 +903,13 @@ class TuxlarpWindow(Adw.ApplicationWindow):
             env["LARP_JOIN_EDGES"] = "0"
             env["LARP_W32_BARRIER_OPT"] = "0"
 
+        if self.sw_fast_path.get_active():
+            env["LARP_HOST_FLOAT"] = "1"
+            env["LARP_SHADER_NATIVE16"] = "1"
+        else:
+            env["LARP_HOST_FLOAT"] = "0"
+            env["LARP_SHADER_NATIVE16"] = "0"
+
         if self.sw_ram.get_active():
             env["LARP_KEEP_DRAWN_PIPELINES"] = "1"
             env["LARP_EVEN_PACING"] = "1"
@@ -802,8 +927,19 @@ class TuxlarpWindow(Adw.ApplicationWindow):
 
         env["LARP_PREP_PROFILE"] = "1" if self.sw_prof.get_active() else "0"
 
-        # Never force-lock F10 upscaler scale or re-introduce bad flags
-        for bad in ("LARP_PIPELINE_WAIT_MS", "LARP_XMA_PRIORITY", "LARP_CARD_TIMES", "LARP_UPSCALER_SCALE", "LARP_SHARPENING"):
+        # Never force-lock F10 settings or re-introduce bad flags
+        for bad in (
+            "LARP_PIPELINE_WAIT_MS",
+            "LARP_XMA_PRIORITY",
+            "LARP_CARD_TIMES",
+            "LARP_UPSCALER",
+            "LARP_UPSCALER_SCALE",
+            "LARP_SHARPENING",
+            "LARP_FRAME_RATE",
+            "LARP_REFLEX",
+            "LARP_FRAME_GENERATION",
+            "LARP_FRAME_GENERATOR",
+        ):
             env.pop(bad, None)
 
         return env
@@ -840,13 +976,18 @@ class TuxlarpWindow(Adw.ApplicationWindow):
 
         env = self.build_launch_env(rt, proton)
         cmd = ["bash", "./run.sh", "--gpu", "nvidia", str(game_exe), "--", "--console", "series-s"]
+        fast_path_txt = "AÇIK (HOST_FLOAT=1, NATIVE16=1)" if self.sw_fast_path.get_active() else "Kapalı"
 
         self.launch_btn.set_sensitive(False)
         self.launch_btn.set_label("Oyun Çalışıyor…")
         self.setup_btn.set_sensitive(False)
         self.append_log(
             f"=== Başlatılıyor: DLSS {mode.upper()} ===\n"
-            f"Runtime : {rt}\nProton  : {proton.name}\nPreset  : {env.get('LARP_DLSS_PRESET', 'K')}\n\n",
+            f"Runtime   : {rt}\n"
+            f"Proton    : {proton.name}\n"
+            f"Preset    : {env.get('LARP_DLSS_PRESET', 'K')}\n"
+            f"Fast-Path : {fast_path_txt}\n"
+            f"F10 Kilit : Serbest (LARP_RESPECT_INI=1)\n\n",
             clear=True,
             expand=True,
         )

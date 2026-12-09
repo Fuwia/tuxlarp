@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# LARP rtx3060-linux (Build v3) — DLSS Quality (1280x720 -> 1920x1080) başlatıcı
+# LARP rtx3060-linux (v1.3.0-linux-rc.1 / Build v5) — DLSS Quality (1280x720 -> 1920x1080) başlatıcı
 # Kullanım:
 #   ./rtx3060-linux/launch-quality.sh "/yol/Grand Theft Auto VI/game/game_scarlett_master.exe"
 # veya:
 #   GAME_EXE="/yol/game_scarlett_master.exe" ./rtx3060-linux/launch-quality.sh
+# İsteğe bağlı NVIDIA Ampere GPU Fast-Path (ayrı ~7,5 GB önbellek):
+#   LARP_HOST_FLOAT=1 LARP_SHADER_NATIVE16=1 ./rtx3060-linux/launch-quality.sh "/yol/game_scarlett_master.exe"
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd -P)
@@ -30,11 +32,12 @@ if [[ -z "${PROTONPATH:-}" ]]; then
     fi
 fi
 
-# 1) Doğrulanmış RTX 3060 + 16 GB RAM + Zen 2 ortam profilini yükle
+# 1) Doğrulanmış RTX 3060 + 16 GB RAM + Zen 2 ortam profilini yükle (F10 kilitsiz: LARP_RESPECT_INI=1)
 set -a
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/profile-rtx3060-16gb.env"
 set +a
+export LARP_RESPECT_INI="${LARP_RESPECT_INI:-1}"
 
 # 2) DLSS / runtime dizinleri
 RUNTIME_DIR="${LARP_RUNTIME_DIR:-$REPO_ROOT}"
@@ -43,7 +46,7 @@ if [[ -d "$RUNTIME_DIR/bin/dlss" && -z "${LARP_LINUX_DLSS_DIR:-}" ]]; then
 fi
 
 # 3) F10 menüsünü kilitlemeden yalnızca başlangıç öncesi upscaler_mode=quality ayarla
-#    (RC.2 #3064: oyun içinde canlı DLSS modu değiştirmekten kaçının.)
+#    (#3064: oyun içinde canlı DLSS modu değiştirmekten kaçının.)
 if [[ -z "${LARP_UPSCALER_SCALE:-}" && "${LARP_KEEP_INI_MODE:-0}" != "1" ]]; then
     if [[ -f "$HOME/.local/share/larp/data/7952987A/settings.ini" ]]; then
         python3 "$SCRIPT_DIR/apply-rtx3060-quality-settings.py" --set-mode quality --quiet || true
