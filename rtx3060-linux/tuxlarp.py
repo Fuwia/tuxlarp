@@ -299,8 +299,8 @@ def load_config() -> dict[str, Any]:
         "prep_profile": True,
         "discord_rpc_enabled": True,
         "discord_show_fps": True,
-        "discord_client_id": os.environ.get("LARP_DISCORD_CLIENT_ID", "").strip(),
-        "discord_large_image": "",
+        "discord_client_id": os.environ.get("LARP_DISCORD_CLIENT_ID", "").strip() or discord_rpc.DEFAULT_DISCORD_CLIENT_ID,
+        "discord_large_image": discord_rpc.DEFAULT_DISCORD_LARGE_IMAGE,
     }
     if CONFIG_PATH.is_file():
         try:
@@ -326,6 +326,10 @@ def load_config() -> dict[str, Any]:
         defaults["runtime_profile"], defaults["runtime_dir"] = det_profile, det_runtime
     if not defaults.get("proton_dir"):
         defaults["proton_dir"] = detect_proton_dir()
+    if not str(defaults.get("discord_client_id", "")).strip():
+        defaults["discord_client_id"] = discord_rpc.DEFAULT_DISCORD_CLIENT_ID
+    if not str(defaults.get("discord_large_image", "")).strip():
+        defaults["discord_large_image"] = discord_rpc.DEFAULT_DISCORD_LARGE_IMAGE
     return defaults
 
 
@@ -1622,9 +1626,11 @@ class TuxlarpWindow(Adw.ApplicationWindow):
             ok, msg = client.connect()
             if ok:
                 ok2, msg2 = client.set_activity(
-                    details="Grand Theft Auto VI (Tuxlarp Test)",
+                    details="Grand Theft Auto VI (TuxLARP Test)",
                     state="TuxLARP • Linux • Streamline FG 2×",
-                    large_image=img,
+                    large_image=img or discord_rpc.DEFAULT_DISCORD_LARGE_IMAGE,
+                    large_text="TuxLARP • github.com/Fuwia/tuxlarp",
+                    buttons=discord_rpc.DEFAULT_DISCORD_BUTTONS,
                 )
                 time.sleep(0.3)
                 client.close()

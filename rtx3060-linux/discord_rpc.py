@@ -25,6 +25,10 @@ OP_CLOSE = 2
 OP_PING = 3
 OP_PONG = 4
 
+DEFAULT_DISCORD_CLIENT_ID = "1580092488734216374"
+DEFAULT_DISCORD_LARGE_IMAGE = "https://raw.githubusercontent.com/Fuwia/tuxlarp/rtx3060-linux/rtx3060-linux/assets/tuxlarp-discord-1024.png"
+DEFAULT_DISCORD_BUTTONS = [{"label": "TuxLARP on GitHub", "url": "https://github.com/Fuwia/tuxlarp"}]
+
 TELEM_RE = re.compile(r"(\d+\.\d+)\s+fps,\s+(\d+\.\d+)\s+ms/frame.*?(\d+)\s+draws/frame")
 COMPILING_RE = re.compile(r"pipelines:.*(?:making|translating|compiling)|shader_cache_misses", re.I)
 
@@ -169,7 +173,8 @@ class DiscordIPCClient:
         state: str,
         start_ts: int | None = None,
         large_image: str = "",
-        large_text: str = "TuxLARP • Linux",
+        large_text: str = "TuxLARP • github.com/Fuwia/tuxlarp",
+        buttons: list[dict[str, str]] | None = None,
     ) -> tuple[bool, str]:
         if self.sock is None:
             ok, msg = self.connect()
@@ -183,9 +188,11 @@ class DiscordIPCClient:
             activity["timestamps"] = {"start": int(start_ts)}
         if large_image.strip():
             activity["assets"] = {
-                "large_image": large_image.strip()[:64],
+                "large_image": large_image.strip()[:256],
                 "large_text": large_text[:128],
             }
+        if buttons:
+            activity["buttons"] = buttons[:2]
         payload = {
             "cmd": "SET_ACTIVITY",
             "args": {"pid": os.getpid(), "activity": activity},
@@ -291,7 +298,8 @@ class LiveRichPresenceSession:
                     state=state,
                     start_ts=self._start_ts,
                     large_image=self.large_image,
-                    large_text="TuxLARP • Linux" + (" • Fast-Path" if self.fast_path else ""),
+                    large_text="TuxLARP • github.com/Fuwia/tuxlarp" + (" • Fast-Path" if self.fast_path else ""),
+                    buttons=[{"label": "TuxLARP on GitHub", "url": "https://github.com/Fuwia/tuxlarp"}],
                 )
                 self.connected = ok
                 self.last_status = msg
