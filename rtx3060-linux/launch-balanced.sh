@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# LARP rtx3060-linux (v1.3.0-linux-rc.1 / Build v6) — DLSS Balanced (1120x624 -> 1920x1080) başlatıcı
+# LARP rtx3060-linux (v1.3.0-linux-rc.1 / Build v8 — GPU Fast-Path) — DLSS Balanced (1120x624 -> 1920x1080) başlatıcı
 # Yoğun kavşaklarda ekstra FPS payı isteyenler için tek komutluk alternatif.
 # Kullanım:
 #   ./rtx3060-linux/launch-balanced.sh "/yol/Grand Theft Auto VI/game/game_scarlett_master.exe"

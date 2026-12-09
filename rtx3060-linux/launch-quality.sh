@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# LARP rtx3060-linux (v1.3.0-linux-rc.1 / Build v6) — DLSS Quality (1280x720 -> 1920x1080) başlatıcı
+# LARP rtx3060-linux (v1.3.0-linux-rc.1 / Build v8 — GPU Fast-Path) — DLSS Quality (1280x720 -> 1920x1080) başlatıcı
 # Kullanım:
 #   ./rtx3060-linux/launch-quality.sh "/yol/Grand Theft Auto VI/game/game_scarlett_master.exe"
 # veya:

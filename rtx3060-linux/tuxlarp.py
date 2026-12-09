@@ -70,8 +70,8 @@ AB_RUNS_CANDIDATES = [
 ]
 
 RUNTIME_PROFILES: list[tuple[str, str, str]] = [
-    ("v130", "v1.3.0-rc.1 — Build v7 (Yeni)", "Cache: NONE #3945 + AVX2 BCPack + 5 CPU PR + 60 FPS / -1.5 netlik"),
-    ("rc2", "v1.2.6-rc.2 — Build v3 (Eski Yedek)", "Tek tıkla eski kararlı sürüme dönüş"),
+    ("v130", "v1.3.0-rc.1 — Build v8 — GPU Fast-Path (Yeni)", "HOST_FLOAT + NATIVE16 açık, #3883/#3887/#3832/#3720 + CPU/VRAM paketi"),
+    ("rc2", "v1.2.6-rc.2 — Build v3 (Eski Yedek)", "Tek tıkla eski kararlı sürüme dönüş (Fast-Path otomatik kapalı)"),
     ("custom", "Özel Runtime Klasörü", "Ayarlar sekmesinden belirlenen klasör"),
 ]
 
@@ -256,6 +256,7 @@ def detect_proton_dir() -> str:
 def load_config() -> dict[str, Any]:
     det_profile, det_runtime = detect_runtime_dir()
     defaults: dict[str, Any] = {
+        "config_version": 8,
         "mode": "quality",
         "runtime_profile": det_profile,
         "game_exe": detect_game_exe(),
@@ -263,7 +264,7 @@ def load_config() -> dict[str, Any]:
         "proton_dir": detect_proton_dir(),
         "mfg_unlocker": True,
         "ampere_shader_opt": True,
-        "gpu_fast_path": False,
+        "gpu_fast_path": True,
         "ram16_guard": True,
         "prep_profile": True,
     }
@@ -272,12 +273,17 @@ def load_config() -> dict[str, Any]:
             saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
             if isinstance(saved, dict):
                 had_profile = "runtime_profile" in saved
+                old_ver = int(saved.get("config_version", 0) or 0)
                 defaults.update(saved)
                 if not had_profile and V130_RUNTIME_CANDIDATE.is_dir():
                     defaults["runtime_profile"] = "v130"
                     defaults["runtime_dir"] = str(V130_RUNTIME_CANDIDATE)
                 elif not had_profile:
                     defaults["runtime_profile"] = infer_runtime_profile(str(defaults.get("runtime_dir", "")))
+                # One-time Build v8 migration: enable GPU Fast-Path by default (user can still turn OFF anytime)
+                if old_ver < 8:
+                    defaults["gpu_fast_path"] = True
+                    defaults["config_version"] = 8
         except Exception:
             pass
     if not defaults.get("game_exe"):
@@ -329,7 +335,11 @@ def parse_env_file(path: pathlib.Path) -> dict[str, str]:
         if not line or line.startswith("#") or "=" not in line:
             continue
         k, v = line.split("=", 1)
-        env[k.strip()] = v.strip().strip('"').strip("'")
+        val = v.strip().strip('"').strip("'")
+        m = re.fullmatch(r"\$\{([A-Za-z0-9_]+):-([^}]*)\}", val)
+        if m:
+            val = os.environ.get(m.group(1)) or m.group(2)
+        env[k.strip()] = val
     return env
 
 
@@ -425,14 +435,14 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         sp.set_needs_attention(False)
 
         launch_group = Adw.PreferencesGroup(
-            title="Hızlı Başlatma — RTX 3060 12 GB (Build v7)",
+            title="Hızlı Başlatma — RTX 3060 12 GB (Build v8 — GPU Fast-Path)",
             description="Runtime sürümünü ve DLSS modunu seçip doğrudan başlatın. LARP_RESPECT_INI=1 ile F10 menüsü kilitsizdir; oyun içi canlı DLSS değişimi yapmayın (#3064).",
         )
         page.add(launch_group)
 
         self.runtime_combo = Adw.ComboRow(
             title="Runtime Sürümü",
-            subtitle="Yeni Build v7 ile eski yedek Build v3 arasında tek tıkla geçiş",
+            subtitle="Yeni Build v8 (GPU Fast-Path) ile eski yedek Build v3 arasında tek tıkla geçiş",
         )
         rt_strings = Gtk.StringList.new([f"{label}  ({hint})" for _, label, hint in RUNTIME_PROFILES])
         self.runtime_combo.set_model(rt_strings)
@@ -466,7 +476,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
 
         self.setup_btn = Gtk.Button(label="Otomatik Kur / Onar")
         self.setup_btn.add_css_class("pill")
-        self.setup_btn.set_tooltip_text("Resmî v1.3.0-linux-rc.1 DLL'lerini, özel Build v7 larp.exe + shader'ları ve settings.ini profilini otomatik kurar")
+        self.setup_btn.set_tooltip_text("Resmî v1.3.0-linux-rc.1 DLL'lerini, özel Build v8 larp.exe + shader'ları ve settings.ini profilini otomatik kurar")
         self.setup_btn.connect("clicked", self.on_auto_setup_clicked)
         btn_box.append(self.setup_btn)
 
@@ -575,9 +585,10 @@ class TuxlarpWindow(Adw.ApplicationWindow):
 
         self.sw_fast_path = Adw.SwitchRow(
             title="NVIDIA Ampere GPU Fast-Path (HOST_FLOAT + NATIVE16)",
-            subtitle="LARP_HOST_FLOAT=1 + LARP_SHADER_NATIVE16=1 — İlk açılışta varsayılan önbelleği silmeden ayrı ~7,5 GB hızlı yol önbelleği oluşturur",
+            subtitle="Build v8'de varsayılan AÇIK — İlk açılışta varsayılan önbelleği silmeden tek seferlik ayrı ~7,5 GB hızlı yol önbelleği oluşturur (eski Build v3'te otomatik kapanır)",
         )
-        self.sw_fast_path.set_active(bool(self.cfg.get("gpu_fast_path", False)))
+        self.sw_fast_path.set_active(bool(self.cfg.get("gpu_fast_path", True)) and self.selected_runtime_profile() != "rc2")
+        self.sw_fast_path.set_sensitive(self.selected_runtime_profile() != "rc2")
         self.sw_fast_path.connect("notify::active", self.on_switch_changed)
         opt_group.add(self.sw_fast_path)
 
@@ -1005,6 +1016,15 @@ class TuxlarpWindow(Adw.ApplicationWindow):
             self.toast(f"Klasör açılamadı: {e}")
 
     # ── Runtime / Mode / Switch / Picker Handlers ────────────────────────────
+    def _sync_fast_path_for_runtime(self) -> None:
+        is_rc2 = self.selected_runtime_profile() == "rc2"
+        self._syncing_runtime_ui = True
+        try:
+            self.sw_fast_path.set_sensitive(not is_rc2)
+            self.sw_fast_path.set_active(False if is_rc2 else bool(self.cfg.get("gpu_fast_path", True)))
+        finally:
+            self._syncing_runtime_ui = False
+
     def on_runtime_profile_changed(self, *_args: Any) -> None:
         if self._syncing_runtime_ui:
             return
@@ -1014,6 +1034,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
             self.cfg["runtime_dir"] = runtime_dir_for_profile(prof, self.cfg.get("runtime_dir", ""))
             self.row_runtime.set_subtitle(self.cfg["runtime_dir"])
         save_config(self.cfg)
+        self._sync_fast_path_for_runtime()
         self.refresh_health()
 
     def on_mode_changed(self, *_args: Any) -> None:
@@ -1021,9 +1042,12 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         save_config(self.cfg)
 
     def on_switch_changed(self, *_args: Any) -> None:
+        if self._syncing_runtime_ui:
+            return
         self.cfg["mfg_unlocker"] = self.sw_mfg.get_active()
         self.cfg["ampere_shader_opt"] = self.sw_shader.get_active()
-        self.cfg["gpu_fast_path"] = self.sw_fast_path.get_active()
+        if self.selected_runtime_profile() != "rc2":
+            self.cfg["gpu_fast_path"] = self.sw_fast_path.get_active()
         self.cfg["ram16_guard"] = self.sw_ram.get_active()
         self.cfg["prep_profile"] = self.sw_prof.get_active()
         save_config(self.cfg)
@@ -1069,6 +1093,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
                         self.runtime_combo.set_selected(idx)
                     finally:
                         self._syncing_runtime_ui = False
+                    self._sync_fast_path_for_runtime()
                     self.refresh_health()
             except GLib.Error:
                 pass
@@ -1139,12 +1164,12 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         run_sh = rt / "linux/run.sh"
         if exe.is_file() and shadow_dxil.is_file() and run_sh.is_file():
             mb = exe.stat().st_size / (1024 * 1024)
-            prof_tag = "v1.3.0 Build v7" if self.selected_runtime_profile() == "v130" else (
+            prof_tag = "v1.3.0 Build v8" if self.selected_runtime_profile() == "v130" else (
                 "v1.2.6-rc.2 Build v3 Yedek" if self.selected_runtime_profile() == "rc2" else rt.name
             )
             self._set_row_status(self.row_binary, "ok", f"Hazır ({prof_tag}) — larp.exe ({mb:.1f} MiB) + shader-replace + linux/run.sh")
         else:
-            self._set_row_status(self.row_binary, "err", "Eksik — 'Otomatik Kur' ile v1.3.0-rc.1 runtime + Build v7 yerleştirin")
+            self._set_row_status(self.row_binary, "err", "Eksik — 'Otomatik Kur' ile v1.3.0-rc.1 runtime + Build v8 yerleştirin")
 
         # 5) settings.ini
         vals, has_bak = read_ini_values()
@@ -1223,7 +1248,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         if self.busy_setup or self.game_proc is not None:
             return
         if self.selected_runtime_profile() == "rc2":
-            self.toast("Eski Build v3 yedeği korunur; Otomatik Kur için 'v1.3.0-rc.1 — Build v7' seçin")
+            self.toast("Eski Build v3 yedeği korunur; Otomatik Kur için 'v1.3.0-rc.1 — Build v8' seçin")
             return
         self.busy_setup = True
         self.setup_btn.set_sensitive(False)
@@ -1245,7 +1270,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
 
         def worker() -> None:
             try:
-                self.append_log(f"=== Tuxlarp Otomatik Kurulum (v1.3.0-linux-rc.1 / Build v7) ===\nHedef runtime: {rt}\n\n", clear=True)
+                self.append_log(f"=== Tuxlarp Otomatik Kurulum (v1.3.0-linux-rc.1 / Build v8) ===\nHedef runtime: {rt}\n\n", clear=True)
                 rt.mkdir(parents=True, exist_ok=True)
 
                 need_full_pack = not (
@@ -1336,7 +1361,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
                                     dst = rt / "bin/shader-replace" / sub / f"{h}.compute.dxil"
                                     atomic_copy(src, dst)
                                     copied_dxil += 1
-                    self.append_log(f"3/4) Özel Build v7 larp.exe, {copied_dxil} güncellenmiş gölge/RT DXIL ve F10-uyumlu linux/run.sh atomik olarak yerleştirildi.\n")
+                    self.append_log(f"3/4) Özel Build v8 larp.exe, {copied_dxil} güncellenmiş gölge/RT DXIL ve F10-uyumlu linux/run.sh atomik olarak yerleştirildi.\n")
                 else:
                     self.append_log("3/4) Yerel derlenmiş target/.../larp.exe bulunamadı (mevcut bin/larp.exe korundu; derlemek için 'bash linux/build.sh').\n")
 
@@ -1395,7 +1420,8 @@ class TuxlarpWindow(Adw.ApplicationWindow):
             env["LARP_JOIN_EDGES"] = "0"
             env["LARP_W32_BARRIER_OPT"] = "0"
 
-        if self.sw_fast_path.get_active():
+        use_fast_path = self.sw_fast_path.get_active() and self.selected_runtime_profile() != "rc2"
+        if use_fast_path:
             env["LARP_HOST_FLOAT"] = "1"
             env["LARP_SHADER_NATIVE16"] = "1"
         else:
@@ -1466,7 +1492,8 @@ class TuxlarpWindow(Adw.ApplicationWindow):
 
         env = self.build_launch_env(rt, proton)
         cmd = ["bash", "./run.sh", "--gpu", "nvidia", str(game_exe), "--", "--console", "series-s"]
-        fast_path_txt = "AÇIK (HOST_FLOAT=1, NATIVE16=1)" if self.sw_fast_path.get_active() else "Kapalı"
+        fast_path_on = env.get("LARP_HOST_FLOAT") == "1" and env.get("LARP_SHADER_NATIVE16") == "1"
+        fast_path_txt = "AÇIK (HOST_FLOAT=1, NATIVE16=1)" if fast_path_on else "Kapalı"
 
         self.launch_btn.set_sensitive(False)
         self.launch_btn.set_label("Oyun Çalışıyor…")

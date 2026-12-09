@@ -1,14 +1,27 @@
 # LARP — RTX 3060 12 GB + Ryzen 5 3600 + 16 GB RAM (Linux) Optimize Sürümü
 
-Bu depo, resmî [larpcity/larp](https://github.com/larpcity/larp) **`v1.3.0-linux-rc.1`** (`fcd3dfe`) sürümünün; **Linux + NVIDIA RTX 3060 12 GB (Ampere SM 8.6) + Ryzen 5 3600 (6C/12T) + 16 GB DDR4 RAM** donanımında **GTA VI (Xbox Series S profili)** için baştan sona optimize edilmiş özel fork'udur (**Build v7**: `v1.3.0-linux-rc.1` tabanı + Build v3–v6 yamaları + **Sertleştirilmiş `#3945` GPU bariyer/kuyruk paketi + 256-bit AVX2 BCPack `#1881` + 5 CPU kayıt PR'ı + `settings.ini` 60 FPS & `-1,5` netlik düzeltmeleri** — **%100 `Cache: NONE`**).
+Bu depo, resmî [larpcity/larp](https://github.com/larpcity/larp) **`v1.3.0-linux-rc.1`** (`fcd3dfe`) sürümünün; **Linux + NVIDIA RTX 3060 12 GB (Ampere SM 8.6) + Ryzen 5 3600 (6C/12T) + 16 GB DDR4 RAM** donanımında **GTA VI (Xbox Series S profili)** için baştan sona optimize edilmiş özel fork'udur (**Build v8 — GPU Fast-Path**: `v1.3.0-linux-rc.1` tabanı + Build v3–v7 yamaları + **varsayılan AÇIK NVIDIA Ampere GPU Fast-Path (`HOST_FLOAT=1` + `NATIVE16=1`)** + **4 sağlam shader/çevirici PR'ı (`#3883`, `#3887`, `#3832`, `#3720`)** + **CPU/VRAM mikro paketi (`#1765`, `#2640`, `#2420`, `#3091`, `#3118`, `#3010`)**).
 
-> - Eski `v1.2.6-linux-rc.2` (Build v3) yedeği `backup-v1.2.6-rc2` dalında korunur; **`Tuxlarp`** içindeki **Runtime Sürümü** seçicisinden tek tıkla eski sürüme dönebilirsiniz.
+> - Eski `v1.2.6-linux-rc.2` (Build v3) yedeği `backup-v1.2.6-rc2` dalında korunur; **`Tuxlarp`** içindeki **Runtime Sürümü** seçicisinden tek tıkla eski sürüme dönebilirsiniz (eski yedekte Fast-Path otomatik kapanır).
 > - Resmî upstream `v1.3.0-linux-rc.1` belgesi için: [`README.upstream.md`](README.upstream.md)
 
 Ana hedefler:
 1. **Sürüş stutter'ını kesmek** (CPU `preparing` sıçramalarını, `>100 ms` / `>250 ms` donmaları, arşiv/BCPack okuma darboğazlarını ve 16 GB RAM/zram baskısını ortadan kaldırmak).
-2. **Linux + NVIDIA görsel bozulmalarını düzeltmek** (güneş/yerel ışık kareli gölgeleri, ıslak yüzey kırmızı/pembe parıltısı `#3249`, küp yansıma kırmızı parıltıları `#2180`, araç boyası 4×4 SSR kareleri `#4059`, kalibresiz HDR sharpening haleleri).
-3. **DLSS Performance (`960×544`) yerine DLSS Quality (`1280×720 → 1920×1080`)** ile görüntüyü belirgin biçimde netleştirip akıcı oynanışı ve **araç yoğunluğunu hiç düşürmeden** korumak.
+2. **Linux + NVIDIA görsel bozulmalarını düzeltmek** (güneş/yerel ışık kareli gölgeleri, ıslak yüzey kırmızı/pembe parıltısı `#3249`, küp yansıma kırmızı parıltıları `#2180`, küp `_cl` kelepçesi `#3832`, araç boyası 4×4 SSR kareleri `#4059`, kalibresiz HDR sharpening haleleri).
+3. **DLSS Performance (`960×544`, Build v7 canlı: `23–28` temel / `46–56` FG 2× FPS) veya DLSS Quality (`1280×720`)** ile akıcı oynanışı ve **araç yoğunluğunu hiç düşürmeden** korumak.
+
+---
+
+## Build v8 Yenilikleri (NVIDIA Ampere GPU Fast-Path Varsayılan AÇIK + Tek Seferlik Önbellek Paketi)
+
+Build v7 canlı testinde `Performance + FG 2×` ile **`23–28` temel FPS (`46–56` FG 2× FPS), `copies 0,1 ms / 0,2 MB` ve `7477 MB VRAM`** ölçüldükten sonra, Build v8 tüm sağlam GPU shader/çevirici kazanımlarını tek seferlik Fast-Path önbellek ısınmasında toplar *(Build v8 canlı A/B FPS farkı ayrıca ölçülecektir)*:
+- **NVIDIA Ampere GPU Fast-Path Varsayılan AÇIK (`LARP_HOST_FLOAT=1` + `LARP_SHADER_NATIVE16=1`):** `Tuxlarp`, `profile-rtx3060-16gb.env` ve v1.3.0 başlatıcılarında varsayılan açık gelir (istendiğinde `Tuxlarp` → **Ayarlar** sekmesinden kapatılabilir; eski Build v3 yedeğinde otomatik kapanır).
+- **4 Sağlam Shader/Çevirici Optimizasyonu (`#3883`, `#3887`, `#3832`, `#3720`):**
+  - `#3883` (`retype_float_phis` + float bitcast `select` katlama) ve `#3887` (`simplify_guarded_uses` — `guarded_facts.rs`) ile daha temiz DXIL üretimi.
+  - `#3832`: Küp `_cl` en-düşük seviye kelepçesi görsel doğruluk düzeltmesi.
+  - `#3720`: `gfx10::Instruction` dword'larını `Words` içinde satır içi tutarak daha hızlı shader çevirisi.
+- **CPU / VRAM / Nesne Mikro Paketi (`#1765`, `#2640`, `#2420`, `#3091`, `#3118`, `#3010`):**
+  - `#1765` (`object.rs` kilitsiz boşluk kontrolü, `O(log N)` private-data temizliği, `SetName` hızlı yol, `NAMED` sızıntı düzeltmesi), `#2420` (tembel depth UAV ayırma — VRAM tasarrufu), `#3091` (`xmem.rs` yürüme tamponu yeniden kullanımı), `#3118` (`heap_events.rs` kare başı scratch yeniden kullanımı), `#3010` (`pix/mod.rs` kısa UTF-16 stack hızlı yolu) ve `#2640` (parçalı `MadeStripe` bitmiş görünüm süpürme).
 
 ---
 
@@ -55,17 +68,17 @@ Build v5 üzerine **sıfır shader/pipeline önbellek yeniden derlemesi (`Cache:
 
 **Test sistemi:** CachyOS Linux `7.3.6`, NVIDIA open kernel `620.73.04`, RTX 3060 12 GB (ReBAR 16 GiB BAR1), Ryzen 5 3600, 16 GB DDR4 + zram, NVMe, `1920×1080`, `DLSS FG 2×` (Streamline `2.14.16` + MFG Unlocker `1.7.3`), `texture_detail = full`.
 
-| Metrik *(Saf oynanış, `>=4000 draw/kare`, menü/FG geçişleri hariç)* | Resmî RC.2 Başlangıç (`GE-Proton 11-14`, ReBAR Kapalı, **DLSS Perf `544p`**) | **Build v3** (`v1.2.6-rc.2`, ReBAR Açık, **DLSS Quality `720p`**) | **Build v4** (`v1.3.0-rc.1`, `#3951` 4× arşiv okuma, **DLSS `Balanced`** *(run.sh kilidi nedeniyle)*) |
-|---|---:|---:|---:|
-| Ölçülen saf oynanış penceresi | 11 pencere | 82 pencere (~7 dk) | **21 pencere** |
-| **Temel FPS** *(FG hariç, F9)* | `16,3 fps` | `15,9 fps` *(~32 FG 2×)* | **`17,8 fps`** *(~35,6 FG 2×)* |
-| **`>250 ms` donma (saf oynanış)** | `1/11 (%9,1)` | **`0/82 (%0,0)`** | **`0/21 (%0,0)`** |
-| **`>100 ms` pencere oranı** | `%36,4` | `%20,7` | **`0/21 (%0,0)`** |
-| **En uzun kare (saf oynanış)** | `381,7 ms` | `146,5 ms` | **`96,9 ms`** |
-| **CPU `preparing` (ortanca / tepe)** | `9,2 ms / 20,9 ms` | `6,3 ms / 15,2 ms` | **`6,3 ms`** |
-| **`ERROR larp_gpu::regions` / çökme** | `0` *(11-14 Xid 109 riski)* | **`0` / 0 çökme** | **`0` / 0 çökme** |
+| Metrik *(Saf oynanış, `>=4000 draw/kare`, menü/FG geçişleri hariç)* | Resmî RC.2 Başlangıç (`GE-Proton 11-14`, ReBAR Kapalı, **DLSS Perf `544p`**) | **Build v3** (`v1.2.6-rc.2`, ReBAR Açık, **DLSS Quality `720p`**) | **Build v4** (`v1.3.0-rc.1`, `#3951` 4× arşiv, **DLSS `Balanced`**) | **Build v7 Canlı** (`v1.3.0-rc.1`, `#3945`+`#1881`+60FPS/`-1.5`, **DLSS Perf `544p` + FG 2×**) |
+|---|---:|---:|---:|---:|
+| Ölçülen saf oynanış penceresi | 11 pencere | 82 pencere (~7 dk) | 21 pencere | Canlı sürüş gözlemi |
+| **Temel FPS** *(FG hariç, F9)* | `16,3 fps` | `15,9 fps` *(~32 FG 2×)* | `17,8 fps` *(~35,6 FG 2×)* | **`23–28 fps`** *(**`46–56` FG 2×**)* |
+| **`>250 ms` donma (saf oynanış)** | `1/11 (%9,1)` | **`0/82 (%0,0)`** | **`0/21 (%0,0)`** | — |
+| **`>100 ms` pencere oranı** | `%36,4` | `%20,7` | **`0/21 (%0,0)`** | — |
+| **En uzun kare (saf oynanış)** | `381,7 ms` | `146,5 ms` | **`96,9 ms`** | — |
+| **CPU `preparing` / `copies`** | `9,2 ms / 20,9 ms` | `6,3 ms / 15,2 ms` | `6,3 ms` | **`copies 0,1 ms / 0,2 MB`** |
+| **Tepe VRAM / Hata** | `0` *(11-14 Xid 109)* | `0` / 0 çökme | `8669 MB` / 0 çökme | **`7477 MB`** / 0 çökme |
 
-> **Dürüst not:** Yukarıdaki sayılar aynı sistemde alınan gerçek açık-dünya sürüş loglarının (`rtx3060-linux/analyze-run.py`) çıktısıdır. Build v4 koşusunda upstream `linux/run.sh` varsayılan olarak `LARP_UPSCALER_SCALE=balanced` enjekte ettiği için Build v5/v6'da `LARP_RESPECT_INI=1` ile bu kilit kaldırılmıştır; Build v6'nın gerçek `1280×720` Quality ve isteğe bağlı `GPU Fast-Path` (`HOST_FLOAT=1` + `NATIVE16=1`) değerleri `Tuxlarp`'taki **Ölçüm & Önbellek** sekmesinden A/B olarak kıyaslanabilir.
+> **Dürüst not:** Yukarıdaki sayılar aynı sistemde alınan gerçek açık-dünya sürüş kayıtlarının (`rtx3060-linux/analyze-run.py` + canlı `play.log`) çıktısıdır. Build v8 GPU Fast-Path (`HOST_FLOAT=1` + `NATIVE16=1`) değerleri tek seferlik önbellek ısınmasından sonra `Tuxlarp` → **Ölçüm & Önbellek** sekmesinden A/B olarak kıyaslanabilir.
 
 ---
 
