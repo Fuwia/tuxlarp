@@ -34,6 +34,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.request
 import zipfile
 from typing import Any
@@ -50,6 +51,8 @@ APP_TITLE = "Tuxlarp"
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+import discord_rpc  # noqa: E402
+import i18n  # noqa: E402
 import settings_presets  # noqa: E402
 
 REPO_ROOT = SCRIPT_DIR.parent
@@ -281,6 +284,7 @@ def load_config() -> dict[str, Any]:
     det_profile, det_runtime = detect_runtime_dir()
     defaults: dict[str, Any] = {
         "config_version": 8,
+        "language": i18n.detect_system_lang(),
         "mode": "quality",
         "console_profile": "series-s",
         "graphics_preset": "rtx3060-sweetspot",
@@ -293,6 +297,10 @@ def load_config() -> dict[str, Any]:
         "gpu_fast_path": True,
         "ram16_guard": True,
         "prep_profile": True,
+        "discord_rpc_enabled": True,
+        "discord_show_fps": True,
+        "discord_client_id": os.environ.get("LARP_DISCORD_CLIENT_ID", "").strip(),
+        "discord_large_image": "",
     }
     if CONFIG_PATH.is_file():
         try:
@@ -408,17 +416,54 @@ def status_icon(level: str) -> Gtk.Image:
 class TuxlarpWindow(Adw.ApplicationWindow):
     def __init__(self, app: Adw.Application) -> None:
         super().__init__(application=app, title=APP_TITLE)
-        self.set_default_size(780, 820)
+        self.set_default_size(840, 820)
         self.cfg = load_config()
+        self.tr = i18n.Translator(str(self.cfg.get("language", "tr")))
         self.game_proc: subprocess.Popen[bytes] | None = None
+        self.rpc_session: discord_rpc.LiveRichPresenceSession | None = None
         self.busy_setup = False
         self._syncing_runtime_ui = False
         self._syncing_tweaks_ui = False
+        self._syncing_preset_ui = False
         self._ab_logs: list[tuple[str, pathlib.Path]] = []
         self._ab_rows: list[Gtk.Widget] = []
         self._cache_rows: list[Gtk.Widget] = []
+        self._log_text_cache = ""
 
-        # Root: ToastOverlay -> ToolbarView -> HeaderBar(ViewSwitcher) + ViewStack + ViewSwitcherBar
+        self.connect("close-request", self._on_close_request)
+        self._build_ui("launch")
+
+    def t(self, key: str, **kwargs: Any) -> str:
+        return self.tr.t(key, **kwargs)
+
+    def _on_close_request(self, *_args: Any) -> bool:
+        if self.rpc_session is not None:
+            self.rpc_session.stop()
+            self.rpc_session = None
+        return False
+
+    def _preset_localized(self, meta: dict[str, str]) -> tuple[str, str]:
+        mapping = {
+            "rtx3060-sweetspot": ("preset_sweetspot_title", "preset_sweetspot_sub"),
+            "rtx3060-max-fps": ("preset_maxfps_title", "preset_maxfps_sub"),
+            "rtx3060-visual": ("preset_visual_title", "preset_visual_sub"),
+            "series-s-clean-default": ("preset_default_title", "preset_default_sub"),
+        }
+        tk, sk = mapping.get(meta["id"], ("", ""))
+        title = self.t(tk) if tk else meta["title"]
+        sub = self.t(sk) if sk else meta["subtitle"]
+        return title, sub
+
+    def _build_ui(self, active_tab: str = "launch") -> None:
+        if hasattr(self, "log_view") and self.log_view is not None:
+            buf = self.log_view.get_buffer()
+            self._log_text_cache = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+
+        self._ab_rows = []
+        self._cache_rows = []
+        self.health_icons: dict[Adw.ActionRow, Gtk.Widget | None] = {}
+
+        # Root: ToastOverlay -> ToolbarView -> HeaderBar(ViewSwitcher + Lang Picker) + 4-Tab ViewStack
         self.toast_overlay = Adw.ToastOverlay()
         self.set_content(self.toast_overlay)
 
@@ -434,8 +479,29 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         )
         header.set_title_widget(self.view_switcher)
 
+        # Compact live language switcher in HeaderBar (1-click TR/EN/DE/ES/RU/PT)
+        lang_badge = next((b for c, _, b in i18n.LANGUAGES if c == self.tr.lang), self.tr.lang.upper())
+        lang_btn = Gtk.MenuButton(label=f"🌐 {lang_badge}")
+        lang_btn.set_tooltip_text(self.t("tooltip_language"))
+        lang_pop = Gtk.Popover()
+        lang_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        lang_box.set_margin_top(6)
+        lang_box.set_margin_bottom(6)
+        lang_box.set_margin_start(6)
+        lang_box.set_margin_end(6)
+        for code, native_name, short in i18n.LANGUAGES:
+            b = Gtk.Button(label=f"{short}  •  {native_name}")
+            b.add_css_class("flat")
+            if code == self.tr.lang:
+                b.add_css_class("accent")
+            b.connect("clicked", self._on_lang_selected, code, native_name, lang_pop)
+            lang_box.append(b)
+        lang_pop.set_child(lang_box)
+        lang_btn.set_popover(lang_pop)
+        header.pack_start(lang_btn)
+
         refresh_btn = Gtk.Button.new_from_icon_name("view-refresh-symbolic")
-        refresh_btn.set_tooltip_text("Sistem, ayar ve önbellek durumunu yenile")
+        refresh_btn.set_tooltip_text(self.t("tooltip_refresh"))
         refresh_btn.connect("clicked", lambda *_: self.refresh_all())
         header.pack_end(refresh_btn)
 
@@ -444,97 +510,158 @@ class TuxlarpWindow(Adw.ApplicationWindow):
 
         bottom_bar = Adw.ViewSwitcherBar(stack=self.stack)
         toolbar.add_bottom_bar(bottom_bar)
-        # Keep bottom bar hidden on normal desktop widths, shown only if window is very narrow
         bottom_bar.set_reveal(False)
 
-        # Build all 3 native Libadwaita tabs
+        # Build all 4 clean, balanced Libadwaita tabs
         self._build_launch_tab()
-        self._build_settings_tab()
+        self._build_graphics_tab()
+        self._build_engine_tab()
         self._build_bench_cache_tab()
+
+        if self._log_text_cache:
+            self.log_view.get_buffer().set_text(self._log_text_cache)
+
+        if self.stack.get_child_by_name(active_tab) is not None:
+            self.stack.set_visible_child_name(active_tab)
+
+        if self.game_proc is not None or self.busy_setup:
+            self.launch_btn.set_sensitive(False)
+            if self.game_proc is not None:
+                self.launch_btn.set_label(self.t("btn_running"))
+            self.setup_btn.set_sensitive(False)
+            self._set_ini_editable(False)
 
         self.refresh_all()
 
-    # ── TAB 1: BAŞLAT ────────────────────────────────────────────────────────
+    def _on_lang_selected(self, _btn: Gtk.Button, code: str, native_name: str, pop: Gtk.Popover) -> None:
+        pop.popdown()
+        if code == self.tr.lang:
+            return
+        cur_tab = self.stack.get_visible_child_name() or "launch"
+        self.tr.set_lang(code)
+        self.cfg["language"] = code
+        save_config(self.cfg)
+        self._build_ui(cur_tab)
+        self.toast(self.t("lang_switched", name=native_name))
+
+    # ── TAB 1: BAŞLAT / PLAY ─────────────────────────────────────────────────
     def _build_launch_tab(self) -> None:
         page = Adw.PreferencesPage()
-        sp = self.stack.add_titled_with_icon(page, "launch", "Başlat", "media-playback-start-symbolic")
+        sp = self.stack.add_titled_with_icon(page, "launch", self.t("tab_play"), "media-playback-start-symbolic")
         sp.set_needs_attention(False)
 
+        # Compact Hero & Primary Actions Card
+        hero_group = Adw.PreferencesGroup()
+        page.add(hero_group)
+
+        hero_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        hero_box.set_margin_top(6)
+        hero_box.set_margin_bottom(8)
+        hero_box.set_halign(Gtk.Align.CENTER)
+
+        title_lbl = Gtk.Label(label=f"{APP_TITLE}  •  GTA VI")
+        title_lbl.add_css_class("title-1")
+        hero_box.append(title_lbl)
+
+        prof_key = str(self.cfg.get("runtime_profile", "v130"))
+        badge_key = "hero_badge_v130" if prof_key == "v130" else ("hero_badge_rc2" if prof_key == "rc2" else "hero_badge_custom")
+        self.hero_badge = Gtk.Label(label=self.t(badge_key))
+        self.hero_badge.add_css_class("dim-label")
+        self.hero_badge.add_css_class("caption")
+        hero_box.append(self.hero_badge)
+
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        btn_box.set_margin_top(8)
+        btn_box.set_halign(Gtk.Align.CENTER)
+
+        self.launch_btn = Gtk.Button(label=self.t("btn_launch"))
+        self.launch_btn.add_css_class("suggested-action")
+        self.launch_btn.add_css_class("pill")
+        self.launch_btn.set_size_request(190, 44)
+        self.launch_btn.connect("clicked", self.on_launch_clicked)
+        btn_box.append(self.launch_btn)
+
+        self.setup_btn = Gtk.Button(label=self.t("btn_setup"))
+        self.setup_btn.add_css_class("pill")
+        self.setup_btn.connect("clicked", self.on_auto_setup_clicked)
+        btn_box.append(self.setup_btn)
+
+        self.analyze_btn = Gtk.Button(label=self.t("btn_analyze"))
+        self.analyze_btn.add_css_class("pill")
+        self.analyze_btn.connect("clicked", self.on_analyze_clicked)
+        btn_box.append(self.analyze_btn)
+
+        hero_box.append(btn_box)
+        hero_group.add(hero_box)
+
+        # Quick Launch Controls (Runtime + DLSS Mode + 1-Click Graphics Preset)
         launch_group = Adw.PreferencesGroup(
-            title="Hızlı Başlatma — RTX 3060 12 GB (Build v8 — GPU Fast-Path)",
-            description="Runtime sürümünü ve DLSS modunu seçip doğrudan başlatın. LARP_RESPECT_INI=1 ile F10 menüsü kilitsizdir; oyun içi canlı DLSS değişimi yapmayın (#3064).",
+            title=self.t("grp_quick_launch"),
+            description=self.t("grp_quick_launch_desc"),
         )
         page.add(launch_group)
 
         self.runtime_combo = Adw.ComboRow(
-            title="Runtime Sürümü",
-            subtitle="Yeni Build v8 (GPU Fast-Path) ile eski yedek Build v3 arasında tek tıkla geçiş",
+            title=self.t("row_runtime_title"),
+            subtitle=self.t("row_runtime_sub"),
         )
-        rt_strings = Gtk.StringList.new([f"{label}  ({hint})" for _, label, hint in RUNTIME_PROFILES])
-        self.runtime_combo.set_model(rt_strings)
+        rt_labels = [self.t("rt_v130_title"), self.t("rt_rc2_title"), self.t("rt_custom_title")]
+        self.runtime_combo.set_model(Gtk.StringList.new(rt_labels))
         rt_idx = next((i for i, (k, _, _) in enumerate(RUNTIME_PROFILES) if k == self.cfg.get("runtime_profile")), 0)
         self.runtime_combo.set_selected(rt_idx)
         self.runtime_combo.connect("notify::selected", self.on_runtime_profile_changed)
         launch_group.add(self.runtime_combo)
 
         self.mode_combo = Adw.ComboRow(
-            title="DLSS Çözünürlük Modu",
-            subtitle="Başlatmadan önce settings.ini'ye otomatik işlenir (F10 kilitsiz)",
+            title=self.t("row_dlss_title"),
+            subtitle=self.t("row_dlss_sub"),
         )
-        mode_strings = Gtk.StringList.new([f"{label}  ({hint})" for _, label, hint in DLSS_MODES])
-        self.mode_combo.set_model(mode_strings)
+        mode_labels = [self.t("dlss_quality"), self.t("dlss_balanced"), self.t("dlss_performance")]
+        self.mode_combo.set_model(Gtk.StringList.new(mode_labels))
         idx = next((i for i, (k, _, _) in enumerate(DLSS_MODES) if k == self.cfg.get("mode")), 0)
         self.mode_combo.set_selected(idx)
         self.mode_combo.connect("notify::selected", self.on_mode_changed)
         launch_group.add(self.mode_combo)
 
-        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        btn_box.set_margin_top(12)
-        btn_box.set_margin_bottom(4)
-        btn_box.set_halign(Gtk.Align.CENTER)
-
-        self.launch_btn = Gtk.Button(label="Oyunu Başlat")
-        self.launch_btn.add_css_class("suggested-action")
-        self.launch_btn.add_css_class("pill")
-        self.launch_btn.set_size_request(190, 42)
-        self.launch_btn.connect("clicked", self.on_launch_clicked)
-        btn_box.append(self.launch_btn)
-
-        self.setup_btn = Gtk.Button(label="Otomatik Kur / Onar")
-        self.setup_btn.add_css_class("pill")
-        self.setup_btn.set_tooltip_text("Resmî v1.3.0-linux-rc.1 DLL'lerini, özel Build v8 larp.exe + shader'ları ve settings.ini profilini otomatik kurar")
-        self.setup_btn.connect("clicked", self.on_auto_setup_clicked)
-        btn_box.append(self.setup_btn)
-
-        self.analyze_btn = Gtk.Button(label="Son Logu Analiz Et")
-        self.analyze_btn.add_css_class("pill")
-        self.analyze_btn.connect("clicked", self.on_analyze_clicked)
-        btn_box.append(self.analyze_btn)
-
-        launch_group.add(btn_box)
+        # Quick Preset selector right on Play tab (synced with Graphics tab!)
+        self.quick_preset_combo = Adw.ComboRow(
+            title=self.t("row_quick_preset_title"),
+            subtitle=self.t("row_quick_preset_sub"),
+        )
+        preset_titles = [self._preset_localized(p)[0] for p in settings_presets.BUILTIN_PRESETS]
+        self.quick_preset_combo.set_model(Gtk.StringList.new(preset_titles))
+        saved_preset = str(self.cfg.get("graphics_preset", "rtx3060-sweetspot"))
+        p_idx = next((i for i, p in enumerate(settings_presets.BUILTIN_PRESETS) if p["id"] == saved_preset), 0)
+        self.quick_preset_combo.set_selected(p_idx)
+        self.quick_preset_combo.connect("notify::selected", self.on_quick_preset_combo_changed)
+        self.quick_preset_apply_btn = Gtk.Button(label=self.t("btn_apply_now"))
+        self.quick_preset_apply_btn.set_valign(Gtk.Align.CENTER)
+        self.quick_preset_apply_btn.connect("clicked", self.on_apply_graphics_preset)
+        self.quick_preset_combo.add_suffix(self.quick_preset_apply_btn)
+        launch_group.add(self.quick_preset_combo)
 
         # Live System & Runtime Health
-        health_group = Adw.PreferencesGroup(title="Sistem ve Kurulum Durumu")
+        health_group = Adw.PreferencesGroup(title=self.t("grp_health"))
         page.add(health_group)
 
-        self.row_rebar = Adw.ActionRow(title="Resizable BAR (ReBAR / BAR1)", subtitle="Kontrol ediliyor...")
-        self.row_proton = Adw.ActionRow(title="Proton (GE-Proton11-17+)", subtitle="Kontrol ediliyor...")
-        self.row_dlls = Adw.ActionRow(title="DLSS / Streamline / MFG DLL'leri", subtitle="Kontrol ediliyor...")
-        self.row_binary = Adw.ActionRow(title="LARP Motoru & Gölge/RT Shader'lar", subtitle="Kontrol ediliyor...")
-        self.row_ini = Adw.ActionRow(title="settings.ini Profili", subtitle="Kontrol ediliyor...")
+        self.row_rebar = Adw.ActionRow(title=self.t("row_rebar"), subtitle="…")
+        self.row_proton = Adw.ActionRow(title=self.t("row_proton"), subtitle="…")
+        self.row_dlls = Adw.ActionRow(title=self.t("row_dlls"), subtitle="…")
+        self.row_binary = Adw.ActionRow(title=self.t("row_bin"), subtitle="…")
+        self.row_ini = Adw.ActionRow(title=self.t("row_ini"), subtitle="…")
+        self.row_discord_health = Adw.ActionRow(title=self.t("row_discord_health"), subtitle="…")
 
-        self.health_icons: dict[Adw.ActionRow, Gtk.Widget | None] = {}
-        for row in (self.row_rebar, self.row_proton, self.row_dlls, self.row_binary, self.row_ini):
+        for row in (self.row_rebar, self.row_proton, self.row_dlls, self.row_binary, self.row_ini, self.row_discord_health):
             self.health_icons[row] = None
             health_group.add(row)
 
         # Expandable Live Output & Telemetry Log
-        log_group = Adw.PreferencesGroup(title="Çıktı ve Oturum Analizi")
+        log_group = Adw.PreferencesGroup(title=self.t("grp_log"))
         page.add(log_group)
 
         self.log_expander = Adw.ExpanderRow(
-            title="Kurulum Günlüğü / Son Oturum İstatistikleri",
-            subtitle="Otomatik kurulum veya oyun çıkışı analiz çıktısı burada görünür",
+            title=self.t("row_log_expander"),
+            subtitle=self.t("row_log_sub"),
         )
         self.log_expander.set_expanded(False)
 
@@ -554,39 +681,39 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         self.log_expander.add_row(scrolled)
         log_group.add(self.log_expander)
 
-    # ── TAB 2: AYARLAR ───────────────────────────────────────────────────────
-    def _build_settings_tab(self) -> None:
+    # ── TAB 2: GRAFİK / GRAPHICS ─────────────────────────────────────────────
+    def _build_graphics_tab(self) -> None:
         page = Adw.PreferencesPage()
-        self.stack.add_titled_with_icon(page, "settings", "Ayarlar", "emblem-system-symbolic")
+        self.stack.add_titled_with_icon(page, "graphics", self.t("tab_graphics"), "applications-graphics-symbolic")
 
-        # 0) RTX 3060 12 GB + Ryzen 5 3600 In-Game Graphics Presets & F10 Import/Export
+        # 1) RTX 3060 12 GB + Ryzen 5 3600 In-Game Graphics Presets & F10 Import/Export
         self.preset_group = Adw.PreferencesGroup(
-            title="RTX 3060 Grafik Presetleri & Import / Export",
-            description="Oyun içi 81 grafik ayarını RTX 3060 12 GB + Ryzen 5 3600'e göre tek tıkla uygular; mevcut DLSS modunuzu ve çözünürlüğünüzü korur. F10 Export/Import (.ini) formatıyla %100 uyumludur.",
+            title=self.t("grp_presets"),
+            description=self.t("grp_presets_desc"),
         )
         page.add(self.preset_group)
 
-        self.preset_combo = Adw.ComboRow(
-            title="Oyun İçi Grafik Preseti",
-            subtitle=settings_presets.BUILTIN_PRESETS[0]["subtitle"],
-        )
-        self.preset_combo.set_model(Gtk.StringList.new([p["title"] for p in settings_presets.BUILTIN_PRESETS]))
         saved_preset = str(self.cfg.get("graphics_preset", "rtx3060-sweetspot"))
         p_idx = next((i for i, p in enumerate(settings_presets.BUILTIN_PRESETS) if p["id"] == saved_preset), 0)
+        p_titles = [self._preset_localized(p)[0] for p in settings_presets.BUILTIN_PRESETS]
+        self.preset_combo = Adw.ComboRow(
+            title=self.t("row_preset_select"),
+            subtitle=self._preset_localized(settings_presets.BUILTIN_PRESETS[p_idx])[1],
+        )
+        self.preset_combo.set_model(Gtk.StringList.new(p_titles))
         self.preset_combo.set_selected(p_idx)
-        self.preset_combo.set_subtitle(settings_presets.BUILTIN_PRESETS[p_idx]["subtitle"])
         self.preset_combo.connect("notify::selected", self.on_graphics_preset_changed)
         self.preset_group.add(self.preset_combo)
 
         preset_apply_row = Adw.ActionRow(
-            title="Seçili Preseti Uygula",
-            subtitle="İlk uygulamada mevcut ayarlarınız otomatik varsayılan yedeğe kaydedilir (bir sonraki açılışta geçerli)",
+            title=self.t("row_preset_apply_title"),
+            subtitle=self.t("row_preset_apply_sub"),
         )
         preset_btn_box = Gtk.Box(spacing=6)
         preset_btn_box.set_valign(Gtk.Align.CENTER)
-        self.preset_info_btn = Gtk.Button(label="İçeriği Gör")
+        self.preset_info_btn = Gtk.Button(label=self.t("btn_details"))
         self.preset_info_btn.connect("clicked", self.on_show_preset_details)
-        self.preset_apply_btn = Gtk.Button(label="Preseti Uygula")
+        self.preset_apply_btn = Gtk.Button(label=self.t("btn_apply_preset"))
         self.preset_apply_btn.add_css_class("suggested-action")
         self.preset_apply_btn.connect("clicked", self.on_apply_graphics_preset)
         preset_btn_box.append(self.preset_info_btn)
@@ -595,14 +722,14 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         self.preset_group.add(preset_apply_row)
 
         self.default_snap_row = Adw.ActionRow(
-            title="Kendi Varsayılan Yedeğin (Snapshot)",
-            subtitle=settings_presets.user_default_info() or "Henüz kaydedilmedi — ilk preset uygulamasında otomatik alınır",
+            title=self.t("row_snapshot_title"),
+            subtitle=settings_presets.user_default_info() or self.t("row_snapshot_none"),
         )
         snap_btn_box = Gtk.Box(spacing=6)
         snap_btn_box.set_valign(Gtk.Align.CENTER)
-        self.save_default_btn = Gtk.Button(label="Varsayılanı Kaydet")
+        self.save_default_btn = Gtk.Button(label=self.t("btn_save_default"))
         self.save_default_btn.connect("clicked", self.on_save_user_default)
-        self.restore_default_btn = Gtk.Button(label="Varsayılana Dön")
+        self.restore_default_btn = Gtk.Button(label=self.t("btn_restore_default"))
         self.restore_default_btn.connect("clicked", self.on_restore_user_default)
         snap_btn_box.append(self.save_default_btn)
         snap_btn_box.append(self.restore_default_btn)
@@ -610,114 +737,79 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         self.preset_group.add(self.default_snap_row)
 
         io_row = Adw.ActionRow(
-            title="Ayarları Dışa / İçe Aktar (F10 Uyumlu .ini)",
-            subtitle="larp-settings-export.ini (F10 > Export/Import) veya settings.ini dosyalarını paylaşın ve yükleyin",
+            title=self.t("row_io_title"),
+            subtitle=self.t("row_io_sub"),
         )
         io_btn_box = Gtk.Box(spacing=6)
         io_btn_box.set_valign(Gtk.Align.CENTER)
-        self.export_ini_btn = Gtk.Button(label="Dışa Aktar…")
+        self.export_ini_btn = Gtk.Button(label=self.t("btn_export"))
         self.export_ini_btn.connect("clicked", self.on_export_settings_ini)
-        self.import_ini_btn = Gtk.Button(label="İçe Aktar…")
+        self.import_ini_btn = Gtk.Button(label=self.t("btn_import"))
         self.import_ini_btn.connect("clicked", self.on_import_settings_ini)
         io_btn_box.append(self.export_ini_btn)
         io_btn_box.append(self.import_ini_btn)
         io_row.add_suffix(io_btn_box)
         self.preset_group.add(io_row)
 
-        # 1) In-App settings.ini Quick Tweaks
+        # 2) Quick In-Game Picture Tweaks
         self.quick_tweak_group = Adw.PreferencesGroup(
-            title="Hızlı settings.ini Ayarları",
-            description="~/.local/share/larp/data/7952987A/settings.ini dosyasını yorumları ve F10 uyumluluğunu koruyarak günceller (ilk değişiklikte otomatik yedeklenir; oyun çalışırken kilitlenir).",
+            title=self.t("grp_quick_tweaks"),
+            description=self.t("grp_quick_tweaks_desc"),
         )
         page.add(self.quick_tweak_group)
 
+        qt_i18n = {
+            "frame_generation": ("qt_fg_title", "qt_fg_sub"),
+            "reflex": ("qt_reflex_title", "qt_reflex_sub"),
+            "upscaler_sharpening": ("qt_nis_title", "qt_nis_sub"),
+            "texture_level_bias": ("qt_bias_title", "qt_bias_sub"),
+            "motion_blur": ("qt_blur_title", "qt_blur_sub"),
+            "tree_tessellation_enabled": ("qt_tree_tess_title", "qt_tree_tess_sub"),
+            "water_tessellation_quality": ("qt_water_tess_title", "qt_water_tess_sub"),
+        }
         self.tweak_combos: dict[str, tuple[Adw.ComboRow, list[tuple[str, str]]]] = {}
         for key, title, subtitle, choices in QUICK_TWEAK_SPECS:
-            combo = Adw.ComboRow(title=title, subtitle=subtitle)
+            tk, sk = qt_i18n.get(key, ("", ""))
+            combo = Adw.ComboRow(title=self.t(tk) if tk else title, subtitle=self.t(sk) if sk else subtitle)
             combo.set_model(Gtk.StringList.new([lbl for _, lbl in choices]))
             combo.connect("notify::selected", self.on_quick_tweak_changed, key)
             self.quick_tweak_group.add(combo)
             self.tweak_combos[key] = (combo, choices)
 
         ini_actions_row = Adw.ActionRow(
-            title="Tam RTX 3060 Profilini Uygula / Yedekten Dön",
-            subtitle="60 FPS + Reflex Boost + NIS kapalı + yerel -1.5 texture bias + görsel kayıpsız GPU tasarrufları",
+            title=self.t("row_legacy_ini_title"),
+            subtitle=self.t("row_legacy_ini_sub"),
         )
         ini_btn_box = Gtk.Box(spacing=6)
         ini_btn_box.set_valign(Gtk.Align.CENTER)
-        self.apply_ini_btn = Gtk.Button(label="Profili Uygula")
+        self.apply_ini_btn = Gtk.Button(label=self.t("btn_apply_base"))
         self.apply_ini_btn.connect("clicked", self.on_apply_ini_clicked)
-        self.restore_ini_btn = Gtk.Button(label="Yedekten Geri Yükle")
+        self.restore_ini_btn = Gtk.Button(label=self.t("btn_restore_bak"))
         self.restore_ini_btn.connect("clicked", self.on_restore_ini_clicked)
         ini_btn_box.append(self.apply_ini_btn)
         ini_btn_box.append(self.restore_ini_btn)
         ini_actions_row.add_suffix(ini_btn_box)
         self.quick_tweak_group.add(ini_actions_row)
 
-        # 2) RTX 3060 Hardware & Runtime Switches
-        opt_group = Adw.PreferencesGroup(title="RTX 3060 12 GB & 16 GB RAM Motor Ayarları")
-        page.add(opt_group)
-
-        self.sw_mfg = Adw.SwitchRow(
-            title="DLSS Frame Generation 2× (MFG Unlocker)",
-            subtitle="PROTON_NVIDIA_NVCUDA=1 + Streamline 2.14.16 + Preset K (Ampere FP16)",
-        )
-        self.sw_mfg.set_active(bool(self.cfg.get("mfg_unlocker", True)))
-        self.sw_mfg.connect("notify::active", self.on_switch_changed)
-        opt_group.add(self.sw_mfg)
-
-        self.sw_shader = Adw.SwitchRow(
-            title="Ampere SM 8.6 Shader Optimizasyonu",
-            subtitle="LARP_LOOP_EXIT=1 + LARP_JOIN_EDGES=1 + LARP_W32_BARRIER_OPT=1",
-        )
-        self.sw_shader.set_active(bool(self.cfg.get("ampere_shader_opt", True)))
-        self.sw_shader.connect("notify::active", self.on_switch_changed)
-        opt_group.add(self.sw_shader)
-
-        self.sw_fast_path = Adw.SwitchRow(
-            title="NVIDIA Ampere GPU Fast-Path (HOST_FLOAT + NATIVE16)",
-            subtitle="Build v8'de varsayılan AÇIK — İlk açılışta varsayılan önbelleği silmeden tek seferlik ayrı ~7,5 GB hızlı yol önbelleği oluşturur (eski Build v3'te otomatik kapanır)",
-        )
-        self.sw_fast_path.set_active(bool(self.cfg.get("gpu_fast_path", True)) and self.selected_runtime_profile() != "rc2")
-        self.sw_fast_path.set_sensitive(self.selected_runtime_profile() != "rc2")
-        self.sw_fast_path.connect("notify::active", self.on_switch_changed)
-        opt_group.add(self.sw_fast_path)
-
-        self.sw_ram = Adw.SwitchRow(
-            title="16 GB RAM + Ryzen 5 3600 Akıcılık Profili",
-            subtitle="KEEP_DRAWN=1, EVEN_PACING=1, DStorage 4/32, Subrender 6, COPY_MEMO=1, TITLE_MEMORY=title",
-        )
-        self.sw_ram.set_active(bool(self.cfg.get("ram16_guard", True)))
-        self.sw_ram.connect("notify::active", self.on_switch_changed)
-        opt_group.add(self.sw_ram)
-
-        self.sw_prof = Adw.SwitchRow(
-            title="CPU Hazırlık Telemetrisi (LARP_PREP_PROFILE=1)",
-            subtitle="play.log'a tex_send / copy_send / steps alt-kırılımını yazar",
-        )
-        self.sw_prof.set_active(bool(self.cfg.get("prep_profile", True)))
-        self.sw_prof.connect("notify::active", self.on_switch_changed)
-        opt_group.add(self.sw_prof)
-
-        # 2b) Optional Advanced Settings (Console Profile + Resolution)
+        # 3) Optional Advanced Settings (Console Profile + Resolution)
         adv_group = Adw.PreferencesGroup(
-            title="Gelişmiş / Advanced (Opsiyonel)",
-            description="Konsol profili (Series S / Series X) ve özel çıkış çözünürlüğü ayarları — varsayılan olarak kapalı/gizli tutulur.",
+            title=self.t("grp_advanced"),
+            description=self.t("grp_advanced_desc"),
         )
         page.add(adv_group)
 
         self.adv_expander = Adw.ExpanderRow(
-            title="Gelişmiş Konsol & Çözünürlük Ayarları",
-            subtitle="Xbox Series S / Series X seçimi ve çıkış çözünürlüğü (settings.ini — bir sonraki açılışta geçerli)",
+            title=self.t("row_adv_expander"),
+            subtitle=self.t("row_adv_sub"),
         )
         self.adv_expander.set_expanded(False)
         adv_group.add(self.adv_expander)
 
         self.console_combo = Adw.ComboRow(
-            title="Konsol Profili (--console)",
-            subtitle="RTX 3060 12 GB için Series S önerilir; Series X daha ağır iç ayar/VRAM kullanır",
+            title=self.t("row_console_title"),
+            subtitle=self.t("row_console_sub"),
         )
-        self.console_combo.set_model(Gtk.StringList.new([lbl for _, lbl, _ in CONSOLE_PROFILES]))
+        self.console_combo.set_model(Gtk.StringList.new([self.t("console_s"), self.t("console_x")]))
         saved_console = str(self.cfg.get("console_profile", "series-s"))
         c_idx = next((i for i, (k, _, _) in enumerate(CONSOLE_PROFILES) if k == saved_console), 0)
         self.console_combo.set_selected(c_idx)
@@ -725,63 +817,137 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         self.adv_expander.add_row(self.console_combo)
 
         self.res_combo = Adw.ComboRow(
-            title="Çıkış Çözünürlüğü (resolution)",
-            subtitle="settings.ini içine yazılır (F10 kilidi açılmaz; sonraki başlatmada aktif olur)",
+            title=self.t("row_res_title"),
+            subtitle=self.t("row_res_sub"),
         )
         self.res_combo.set_model(Gtk.StringList.new([lbl for _, lbl in RESOLUTION_PRESETS]))
         self.res_combo.connect("notify::selected", self.on_resolution_preset_changed)
         self.adv_expander.add_row(self.res_combo)
 
-        self.res_custom_row = Adw.EntryRow(title="Özel Çözünürlük (örn. 1600x900)")
+        self.res_custom_row = Adw.EntryRow(title=self.t("row_res_custom"))
         self.res_custom_row.set_show_apply_button(True)
         self.res_custom_row.connect("apply", self.on_custom_resolution_apply)
         self.adv_expander.add_row(self.res_custom_row)
 
+    # ── TAB 3: MOTOR / ENGINE ────────────────────────────────────────────────
+    def _build_engine_tab(self) -> None:
+        page = Adw.PreferencesPage()
+        self.stack.add_titled_with_icon(page, "engine", self.t("tab_engine"), "emblem-system-symbolic")
+
+        # 1) RTX 3060 Hardware & Runtime Switches
+        opt_group = Adw.PreferencesGroup(title=self.t("grp_engine_opts"))
+        page.add(opt_group)
+
+        self.sw_mfg = Adw.SwitchRow(title=self.t("sw_mfg_title"), subtitle=self.t("sw_mfg_sub"))
+        self.sw_mfg.set_active(bool(self.cfg.get("mfg_unlocker", True)))
+        self.sw_mfg.connect("notify::active", self.on_switch_changed)
+        opt_group.add(self.sw_mfg)
+
+        self.sw_shader = Adw.SwitchRow(title=self.t("sw_shader_title"), subtitle=self.t("sw_shader_sub"))
+        self.sw_shader.set_active(bool(self.cfg.get("ampere_shader_opt", True)))
+        self.sw_shader.connect("notify::active", self.on_switch_changed)
+        opt_group.add(self.sw_shader)
+
+        self.sw_fast_path = Adw.SwitchRow(title=self.t("sw_fast_title"), subtitle=self.t("sw_fast_sub"))
+        self.sw_fast_path.set_active(bool(self.cfg.get("gpu_fast_path", True)) and self.selected_runtime_profile() != "rc2")
+        self.sw_fast_path.set_sensitive(self.selected_runtime_profile() != "rc2")
+        self.sw_fast_path.connect("notify::active", self.on_switch_changed)
+        opt_group.add(self.sw_fast_path)
+
+        self.sw_ram = Adw.SwitchRow(title=self.t("sw_ram_title"), subtitle=self.t("sw_ram_sub"))
+        self.sw_ram.set_active(bool(self.cfg.get("ram16_guard", True)))
+        self.sw_ram.connect("notify::active", self.on_switch_changed)
+        opt_group.add(self.sw_ram)
+
+        self.sw_prof = Adw.SwitchRow(title=self.t("sw_prof_title"), subtitle=self.t("sw_prof_sub"))
+        self.sw_prof.set_active(bool(self.cfg.get("prep_profile", True)))
+        self.sw_prof.connect("notify::active", self.on_switch_changed)
+        opt_group.add(self.sw_prof)
+
+        # 2) Discord Rich Presence (Zero-dependency Linux Unix IPC)
+        discord_group = Adw.PreferencesGroup(
+            title=self.t("grp_discord"),
+            description=self.t("grp_discord_desc"),
+        )
+        page.add(discord_group)
+
+        self.sw_discord = Adw.SwitchRow(title=self.t("sw_discord_title"), subtitle=self.t("sw_discord_sub"))
+        self.sw_discord.set_active(bool(self.cfg.get("discord_rpc_enabled", True)))
+        self.sw_discord.connect("notify::active", self.on_switch_changed)
+        discord_group.add(self.sw_discord)
+
+        self.sw_discord_fps = Adw.SwitchRow(title=self.t("sw_discord_fps_title"), subtitle=self.t("sw_discord_fps_sub"))
+        self.sw_discord_fps.set_active(bool(self.cfg.get("discord_show_fps", True)))
+        self.sw_discord_fps.connect("notify::active", self.on_switch_changed)
+        discord_group.add(self.sw_discord_fps)
+
+        self.entry_discord_cid = Adw.EntryRow(title=self.t("row_discord_cid"))
+        self.entry_discord_cid.set_text(str(self.cfg.get("discord_client_id", "")))
+        self.entry_discord_cid.set_show_apply_button(True)
+        self.entry_discord_cid.connect("apply", self.on_discord_settings_apply)
+        discord_group.add(self.entry_discord_cid)
+
+        self.entry_discord_img = Adw.EntryRow(title=self.t("row_discord_img"))
+        self.entry_discord_img.set_text(str(self.cfg.get("discord_large_image", "")))
+        self.entry_discord_img.set_show_apply_button(True)
+        self.entry_discord_img.connect("apply", self.on_discord_settings_apply)
+        discord_group.add(self.entry_discord_img)
+
+        self.row_discord_action = Adw.ActionRow(
+            title=self.t("row_discord_actions"),
+            subtitle="…",
+        )
+        disc_btn_box = Gtk.Box(spacing=6)
+        disc_btn_box.set_valign(Gtk.Align.CENTER)
+        disc_test_btn = Gtk.Button(label=self.t("btn_discord_test"))
+        disc_test_btn.add_css_class("suggested-action")
+        disc_test_btn.connect("clicked", self.on_discord_test_clicked)
+        disc_portal_btn = Gtk.Button(label=self.t("btn_discord_portal"))
+        disc_portal_btn.connect("clicked", self.on_open_discord_portal)
+        disc_btn_box.append(disc_test_btn)
+        disc_btn_box.append(disc_portal_btn)
+        self.row_discord_action.add_suffix(disc_btn_box)
+        discord_group.add(self.row_discord_action)
+
         # 3) Paths & System Tools
-        paths_group = Adw.PreferencesGroup(title="Dosya Yolları ve Sistem Araçları")
+        paths_group = Adw.PreferencesGroup(title=self.t("grp_paths"))
         page.add(paths_group)
 
-        self.row_game = self._make_path_row("Oyun EXE (game_scarlett_master.exe)", self.cfg["game_exe"], self.on_pick_game_exe)
-        self.row_runtime = self._make_path_row("LARP Runtime Klasörü", self.cfg["runtime_dir"], self.on_pick_runtime_dir)
-        self.row_proton_path = self._make_path_row("Proton Klasörü", self.cfg["proton_dir"], self.on_pick_proton_dir)
+        self.row_game = self._make_path_row(self.t("row_game_exe"), self.cfg["game_exe"], self.on_pick_game_exe)
+        self.row_runtime = self._make_path_row(self.t("row_rt_dir"), self.cfg["runtime_dir"], self.on_pick_runtime_dir)
+        self.row_proton_path = self._make_path_row(self.t("row_proton_dir"), self.cfg["proton_dir"], self.on_pick_proton_dir)
         paths_group.add(self.row_game)
         paths_group.add(self.row_runtime)
         paths_group.add(self.row_proton_path)
 
-        tune_row = Adw.ActionRow(
-            title="16 GB RAM / zram / NVMe Çekirdek Ayarı",
-            subtitle="Geçici (reboot ile sıfırlanır): swappiness=60, THP=madvise, NVMe=none (pkexec)",
-        )
-        tune_btn = Gtk.Button(label="Uygula")
+        tune_row = Adw.ActionRow(title=self.t("row_tune_title"), subtitle=self.t("row_tune_sub"))
+        tune_btn = Gtk.Button(label=self.t("btn_apply"))
         tune_btn.set_valign(Gtk.Align.CENTER)
         tune_btn.connect("clicked", self.on_linux_tune_clicked)
         tune_row.add_suffix(tune_btn)
         paths_group.add(tune_row)
 
-        desk_row = Adw.ActionRow(
-            title="Uygulama Menüsü Kısayolu",
-            subtitle="~/.local/share/applications/tuxlarp.desktop dosyasını kurar",
-        )
-        desk_btn = Gtk.Button(label="Kısayol Kur")
+        desk_row = Adw.ActionRow(title=self.t("row_desk_title"), subtitle=self.t("row_desk_sub"))
+        desk_btn = Gtk.Button(label=self.t("btn_install_desk"))
         desk_btn.set_valign(Gtk.Align.CENTER)
         desk_btn.connect("clicked", self.on_install_desktop_clicked)
         desk_row.add_suffix(desk_btn)
         paths_group.add(desk_row)
 
-    # ── TAB 3: ÖLÇÜM & ÖNBELLEK ──────────────────────────────────────────────
+    # ── TAB 4: ÖLÇÜM / MONITOR ───────────────────────────────────────────────
     def _build_bench_cache_tab(self) -> None:
         page = Adw.PreferencesPage()
-        self.stack.add_titled_with_icon(page, "bench", "Ölçüm & Önbellek", "utilities-system-monitor-symbolic")
+        self.stack.add_titled_with_icon(page, "bench", self.t("tab_monitor"), "utilities-system-monitor-symbolic")
 
         # 1) A/B Benchmark Comparison
         ab_ctrl_group = Adw.PreferencesGroup(
-            title="A/B Benchmark Karşılaştırma",
-            description="work/ab-runs/*.log ve play.log kayıtlarından iki oturumu saf oynanış metrikleriyle (FG hariç temel FPS, p99, donmalar, CPU prep, VRAM) karşılaştırın.",
+            title=self.t("grp_ab"),
+            description=self.t("grp_ab_desc"),
         )
         page.add(ab_ctrl_group)
 
-        self.ab_combo_a = Adw.ComboRow(title="Baz Koşu (A)", subtitle="Referans / eski sürüm logu")
-        self.ab_combo_b = Adw.ComboRow(title="Yeni Koşu (B)", subtitle="Test edilen yeni sürüm logu")
+        self.ab_combo_a = Adw.ComboRow(title=self.t("row_ab_a"), subtitle=self.t("row_ab_a_sub"))
+        self.ab_combo_b = Adw.ComboRow(title=self.t("row_ab_b"), subtitle=self.t("row_ab_b_sub"))
         ab_ctrl_group.add(self.ab_combo_a)
         ab_ctrl_group.add(self.ab_combo_b)
 
@@ -790,13 +956,13 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         ab_btn_box.set_margin_bottom(4)
         ab_btn_box.set_halign(Gtk.Align.CENTER)
 
-        self.ab_compare_btn = Gtk.Button(label="Karşılaştır (B − A)")
+        self.ab_compare_btn = Gtk.Button(label=self.t("btn_compare"))
         self.ab_compare_btn.add_css_class("suggested-action")
         self.ab_compare_btn.add_css_class("pill")
         self.ab_compare_btn.connect("clicked", self.on_ab_compare_clicked)
         ab_btn_box.append(self.ab_compare_btn)
 
-        ab_reload_btn = Gtk.Button(label="Log Listesini Yenile")
+        ab_reload_btn = Gtk.Button(label=self.t("btn_reload_logs"))
         ab_reload_btn.add_css_class("pill")
         ab_reload_btn.connect("clicked", lambda *_: self.refresh_ab_log_list())
         ab_btn_box.append(ab_reload_btn)
@@ -804,29 +970,29 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         ab_ctrl_group.add(ab_btn_box)
 
         self.ab_results_group = Adw.PreferencesGroup(
-            title="Saf Oynanış Fark Tablosu",
-            description="İki log seçip 'Karşılaştır' tuşuna basın.",
+            title=self.t("grp_ab_results"),
+            description=self.t("grp_ab_results_desc"),
         )
         page.add(self.ab_results_group)
 
         # 2) Safe Cache Inspector (100% READ-ONLY — ZERO delete buttons!)
         self.cache_group = Adw.PreferencesGroup(
-            title="Güvenli Önbellek İnceleyici (Salt-Okunur)",
-            description="~/.cache/larp/ disk kullanımını yalnızca okur; hiçbir önbellek dosyasını silmez veya değiştirmez.",
+            title=self.t("grp_cache"),
+            description=self.t("grp_cache_desc"),
         )
         page.add(self.cache_group)
 
         cache_hdr = Adw.ActionRow(
-            title="Toplam Önbellek Boyutu (~/.cache/larp)",
-            subtitle="Taranıyor...",
+            title=self.t("row_cache_total"),
+            subtitle=self.t("scanning"),
         )
         self.cache_summary_row = cache_hdr
         cache_btn_box = Gtk.Box(spacing=6)
         cache_btn_box.set_valign(Gtk.Align.CENTER)
 
-        cache_rescan_btn = Gtk.Button(label="Yenile")
+        cache_rescan_btn = Gtk.Button(label=self.t("btn_rescan"))
         cache_rescan_btn.connect("clicked", lambda *_: self.refresh_cache_inspector())
-        cache_open_btn = Gtk.Button(label="Önbellek Klasörünü Aç")
+        cache_open_btn = Gtk.Button(label=self.t("btn_open_cache"))
         cache_open_btn.connect("clicked", self.on_open_cache_dir)
         cache_btn_box.append(cache_rescan_btn)
         cache_btn_box.append(cache_open_btn)
@@ -835,9 +1001,9 @@ class TuxlarpWindow(Adw.ApplicationWindow):
 
     # ── Shared UI Helpers ────────────────────────────────────────────────────
     def _make_path_row(self, title: str, value: str, cb: Any) -> Adw.ActionRow:
-        row = Adw.ActionRow(title=title, subtitle=value or "Seçilmedi")
+        row = Adw.ActionRow(title=title, subtitle=value or self.t("not_selected"))
         row.set_subtitle_lines(2)
-        btn = Gtk.Button(label="Seç…")
+        btn = Gtk.Button(label=self.t("btn_choose"))
         btn.set_valign(Gtk.Align.CENTER)
         btn.connect("clicked", cb)
         row.add_suffix(btn)
@@ -854,6 +1020,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
 
     def _set_ini_editable(self, editable: bool) -> None:
         self.preset_group.set_sensitive(editable)
+        self.quick_preset_apply_btn.set_sensitive(editable)
         self.quick_tweak_group.set_sensitive(editable)
         self.res_combo.set_sensitive(editable)
         self.res_custom_row.set_sensitive(editable)
@@ -981,19 +1148,48 @@ class TuxlarpWindow(Adw.ApplicationWindow):
             info or "Henüz kaydedilmedi — ilk preset uygulamasında otomatik alınır"
         )
 
+    def on_quick_preset_combo_changed(self, *_args: Any) -> None:
+        if self._syncing_preset_ui:
+            return
+        idx = self.quick_preset_combo.get_selected()
+        if not (0 <= idx < len(settings_presets.BUILTIN_PRESETS)):
+            return
+        self._syncing_preset_ui = True
+        try:
+            self.preset_combo.set_selected(idx)
+            meta = settings_presets.BUILTIN_PRESETS[idx]
+            _, sub = self._preset_localized(meta)
+            self.preset_combo.set_subtitle(sub)
+            self.cfg["graphics_preset"] = meta["id"]
+            save_config(self.cfg)
+        finally:
+            self._syncing_preset_ui = False
+
     def on_graphics_preset_changed(self, *_args: Any) -> None:
-        meta = self.selected_graphics_preset()
-        self.preset_combo.set_subtitle(meta["subtitle"])
-        self.cfg["graphics_preset"] = meta["id"]
-        save_config(self.cfg)
+        if self._syncing_preset_ui:
+            return
+        idx = self.preset_combo.get_selected()
+        if not (0 <= idx < len(settings_presets.BUILTIN_PRESETS)):
+            return
+        self._syncing_preset_ui = True
+        try:
+            self.quick_preset_combo.set_selected(idx)
+            meta = settings_presets.BUILTIN_PRESETS[idx]
+            _, sub = self._preset_localized(meta)
+            self.preset_combo.set_subtitle(sub)
+            self.cfg["graphics_preset"] = meta["id"]
+            save_config(self.cfg)
+        finally:
+            self._syncing_preset_ui = False
 
     def on_show_preset_details(self, *_args: Any) -> None:
         meta = self.selected_graphics_preset()
+        title, _ = self._preset_localized(meta)
         dlg = Adw.AlertDialog(
-            heading=meta["title"],
+            heading=title,
             body=meta["summary"],
         )
-        dlg.add_response("close", "Kapat")
+        dlg.add_response("close", self.t("btn_close"))
         dlg.set_default_response("close")
         dlg.present(self)
 
@@ -1360,6 +1556,8 @@ class TuxlarpWindow(Adw.ApplicationWindow):
             self.cfg["runtime_dir"] = runtime_dir_for_profile(prof, self.cfg.get("runtime_dir", ""))
             self.row_runtime.set_subtitle(self.cfg["runtime_dir"])
         save_config(self.cfg)
+        badge_key = "hero_badge_v130" if prof == "v130" else ("hero_badge_rc2" if prof == "rc2" else "hero_badge_custom")
+        self.hero_badge.set_label(self.t(badge_key))
         self._sync_fast_path_for_runtime()
         self.refresh_health()
 
@@ -1376,7 +1574,89 @@ class TuxlarpWindow(Adw.ApplicationWindow):
             self.cfg["gpu_fast_path"] = self.sw_fast_path.get_active()
         self.cfg["ram16_guard"] = self.sw_ram.get_active()
         self.cfg["prep_profile"] = self.sw_prof.get_active()
+        self.cfg["discord_rpc_enabled"] = self.sw_discord.get_active()
+        self.cfg["discord_show_fps"] = self.sw_discord_fps.get_active()
         save_config(self.cfg)
+        self._refresh_discord_health()
+
+    def on_discord_settings_apply(self, *_args: Any) -> None:
+        cid = self.entry_discord_cid.get_text().strip()
+        img = self.entry_discord_img.get_text().strip()
+        if cid and not cid.isdigit():
+            self.toast("Discord Application Client ID yalnızca rakamlardan oluşmalıdır")
+            return
+        self.cfg["discord_client_id"] = cid
+        self.cfg["discord_large_image"] = img
+        save_config(self.cfg)
+        self._refresh_discord_health()
+        self.toast("Discord Rich Presence ayarları kaydedildi")
+
+    def on_open_discord_portal(self, *_args: Any) -> None:
+        try:
+            subprocess.Popen(["xdg-open", "https://discord.com/developers/applications"])
+        except Exception as e:
+            self.toast(f"Tarayıcı açılamadı: {e}")
+
+    def on_discord_test_clicked(self, *_args: Any) -> None:
+        cid = self.entry_discord_cid.get_text().strip()
+        img = self.entry_discord_img.get_text().strip()
+        if cid:
+            self.cfg["discord_client_id"] = cid
+            self.cfg["discord_large_image"] = img
+            save_config(self.cfg)
+        if not cid or not cid.isdigit():
+            self.toast("Önce Discord Developer Portal'dan aldığınız sayısal Client ID'yi girin")
+            return
+
+        def worker() -> None:
+            client = discord_rpc.DiscordIPCClient(cid, timeout=3.0)
+            ok, msg = client.connect()
+            if ok:
+                ok2, msg2 = client.set_activity(
+                    details="Grand Theft Auto VI (Tuxlarp Test)",
+                    state="RTX 3060 12 GB • Linux • Streamline FG 2×",
+                    large_image=img,
+                )
+                time.sleep(0.3)
+                client.close()
+                final_msg = f"Discord RPC OK: {msg}" if ok2 else f"Discord RPC Hata: {msg2}"
+            else:
+                final_msg = f"Discord RPC: {msg}"
+
+            def done() -> bool:
+                self._refresh_discord_health()
+                self.toast(final_msg)
+                return False
+
+            GLib.idle_add(done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _refresh_discord_health(self) -> None:
+        enabled = bool(self.cfg.get("discord_rpc_enabled", True))
+        cid = str(self.cfg.get("discord_client_id", "")).strip()
+        socks = discord_rpc.find_discord_sockets()
+        sock_name = socks[0].name if socks else ""
+        if not enabled:
+            msg = self.t("discord_disabled")
+            self._set_row_status(self.row_discord_health, "warn", msg)
+            self.row_discord_action.set_subtitle(msg)
+        elif self.rpc_session is not None and self.rpc_session.connected:
+            msg = self.t("discord_active", sock=sock_name or "discord-ipc")
+            self._set_row_status(self.row_discord_health, "ok", msg)
+            self.row_discord_action.set_subtitle(msg)
+        elif not socks:
+            msg = self.t("discord_no_socket")
+            self._set_row_status(self.row_discord_health, "warn", msg)
+            self.row_discord_action.set_subtitle(msg)
+        elif not cid or not cid.isdigit():
+            msg = self.t("discord_need_id", sock=sock_name)
+            self._set_row_status(self.row_discord_health, "warn", msg)
+            self.row_discord_action.set_subtitle(msg)
+        else:
+            msg = self.t("discord_ready", sock=sock_name)
+            self._set_row_status(self.row_discord_health, "ok", msg)
+            self.row_discord_action.set_subtitle(msg)
 
     def on_pick_game_exe(self, *_args: Any) -> None:
         dlg = Gtk.FileDialog(title="game_scarlett_master.exe Seç")
@@ -1507,6 +1787,9 @@ class TuxlarpWindow(Adw.ApplicationWindow):
             self._set_row_status(self.row_ini, "ok", f"mode={cur_mode} • FG={fg} • Reflex={rfx} ({bak_txt})")
         else:
             self._set_row_status(self.row_ini, "warn", "settings.ini henüz yok ('Profili Uygula' ile oluşturulur)")
+
+        # 6) Discord Rich Presence
+        self._refresh_discord_health()
 
     def on_apply_ini_clicked(self, *_args: Any) -> None:
         if self.game_proc is not None or self.busy_setup:
@@ -1825,9 +2108,29 @@ class TuxlarpWindow(Adw.ApplicationWindow):
         fast_path_txt = "AÇIK (HOST_FLOAT=1, NATIVE16=1)" if fast_path_on else "Kapalı"
 
         self.launch_btn.set_sensitive(False)
-        self.launch_btn.set_label("Oyun Çalışıyor…")
+        self.launch_btn.set_label(self.t("btn_running"))
         self.setup_btn.set_sensitive(False)
         self._set_ini_editable(False)
+
+        # Start live Discord Rich Presence if enabled & Client ID configured
+        if self.rpc_session is not None:
+            self.rpc_session.stop()
+            self.rpc_session = None
+        if bool(self.cfg.get("discord_rpc_enabled", True)):
+            cid = str(self.cfg.get("discord_client_id", "")).strip()
+            if cid.isdigit():
+                self.rpc_session = discord_rpc.LiveRichPresenceSession(
+                    client_id=cid,
+                    play_log=PLAY_LOG,
+                    dlss_mode=mode,
+                    fg_mode=ini_vals.get("frame_generation", "2x"),
+                    console_profile=console_profile,
+                    fast_path=fast_path_on,
+                    show_fps=bool(self.cfg.get("discord_show_fps", True)),
+                    large_image=str(self.cfg.get("discord_large_image", "")).strip(),
+                )
+                self.rpc_session.start()
+
         self.append_log(
             f"=== Başlatılıyor: DLSS {mode.upper()} ({console_profile.upper()}, {cur_res}) ===\n"
             f"Runtime   : {rt}\n"
@@ -1836,6 +2139,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
             f"Proton    : {proton.name}\n"
             f"Preset    : {env.get('LARP_DLSS_PRESET', 'K')}\n"
             f"Fast-Path : {fast_path_txt}\n"
+            f"Discord   : {'Aktif' if self.rpc_session is not None else 'Kapalı / Client ID yok'}\n"
             f"F10 Kilit : Serbest (LARP_RESPECT_INI=1)\n\n",
             clear=True,
             expand=True,
@@ -1851,6 +2155,9 @@ class TuxlarpWindow(Adw.ApplicationWindow):
                 self.append_log(f"Başlatma hatası: {e}\n")
             finally:
                 self.game_proc = None
+                if self.rpc_session is not None:
+                    self.rpc_session.stop()
+                    self.rpc_session = None
 
             self.append_log(f"\nOyun kapandı (çıkış kodu: {rc}).\n")
             if PLAY_LOG.is_file():
@@ -1863,7 +2170,7 @@ class TuxlarpWindow(Adw.ApplicationWindow):
 
             def done_ui() -> bool:
                 self.launch_btn.set_sensitive(True)
-                self.launch_btn.set_label("Oyunu Başlat")
+                self.launch_btn.set_label(self.t("btn_launch"))
                 self.setup_btn.set_sensitive(True)
                 self._set_ini_editable(True)
                 self.refresh_all()
