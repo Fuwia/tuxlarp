@@ -703,7 +703,7 @@ fn ordered_copies(items: &[(usize, u64, u64, u32)]) -> bool {
     true
 }
 
-fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec<usize>> {
+pub(crate) fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec<usize>> {
     if n == 0 {
         return Vec::new();
     }
@@ -8477,6 +8477,11 @@ fn record_copy_stats(local: [u64; 2 * COPY_CLASSES], list_count: u64) {
     COPY_COUNTS[COPY_LIST_COUNT].fetch_add(list_count, Ordering::Relaxed);
 }
 
+#[inline]
+fn small_and_heap_copy_total(pieces: usize, up: usize, heap: usize, scattered: bool) -> usize {
+    pieces + up + if scattered { 0 } else { heap }
+}
+
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
@@ -8839,15 +8844,39 @@ impl Host {
         } else {
             None
         };
+        // The fed heap's copies as one compute scatter (`crate::heapscatter`),
+        // beside the copy queue: the other classes write other buffers. If
+        // scatter cannot take this batch (e.g. a 32-bit offset overflow or
+        // every scatter list in flight), it goes to the copy queue, which
+        // `heapscatter::send` has put behind the scatters before it.
+        // Standalone upload buffers are still retired either way.
+        let scattered = match heap {
+            Some((ref queued, ref buffer)) if crate::heapscatter::on() => {
+                crate::heapscatter::send(queued, buffer)
+            }
+            _ => false,
+        };
         let zero_count = zeros.as_ref().map_or(0, |(_, items)| items.len());
         let up_copies: usize = up.iter().map(|send| send.spans.copy_count()).sum();
-        let total = zero_count + pieces.len() + up_copies + heap.as_ref().map_or(0, |(q, _)| q.len());
-        if total > 0 {
+        let copy_total = zero_count
+            + small_and_heap_copy_total(
+                pieces.len(),
+                up_copies,
+                heap.as_ref().map_or(0, |(q, _)| q.len()),
+                scattered,
+            );
+        if copy_total > 0 {
             let total_bytes: u64 = pieces
                 .iter()
                 .map(|c| c.len)
                 .chain(up.iter().map(|s| s.spans.total_len()))
-                .chain(heap.iter().flat_map(|(q, _)| q.iter().map(|c| c.len)))
+                .chain(if scattered {
+                    None
+                } else {
+                    heap.as_ref()
+                }
+                .into_iter()
+                .flat_map(|(q, _)| q.iter().map(|c| c.len)))
                 .sum();
             let copy_queue_idle = !COPIES_UNSIGNALLED.load(Ordering::Relaxed)
                 && self.copy_sent.load(Ordering::Acquire)
@@ -8863,7 +8892,7 @@ impl Host {
                     self.copies_behind_tiles();
                 }
             }
-            let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
+            let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(copy_total);
             if let Some((zero_src, ref zero_items)) = zeros {
                 for (dst, at, len) in zero_items {
                     copies.push(CopyRef {
@@ -8899,7 +8928,7 @@ impl Host {
                     });
                 });
             }
-            if let Some((ref queued, ref buffer)) = heap {
+            if !scattered && let Some((ref queued, ref buffer)) = heap {
                 for q in queued {
                     copies.push(CopyRef {
                         class: CopyClass::Heap,
@@ -8922,6 +8951,8 @@ impl Host {
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
             }
+        }
+        if copy_total > 0 || heap.is_some() {
             let mut retired_bytes: usize = 0;
             let mut retired_up: Vec<ID3D12Resource> = Vec::new();
             for c in pieces {
@@ -9379,6 +9410,25 @@ impl Host {
         }
     }
 
+    /// The copy queue's fence and a value of it behind everything sent to the
+    /// copy queue so far (signalled here if it was not yet), for a queue that
+    /// must run behind those copies (`crate::heapscatter`'s, after heap copies
+    /// it left to the copy queue). Under the submission lock, as
+    /// [`Host::copy_send`] is.
+    pub(crate) fn copies_signalled(&self) -> (&ID3D12Fence, u64) {
+        self.signal_copies();
+        (&self.copy_fence, self.copy_sent.load(Ordering::Acquire))
+    }
+
+    /// The copy queue runs nothing sent to it from here on before `fence` has
+    /// reached `value` (`crate::heapscatter`: heap copies it left to the copy
+    /// queue go behind its earlier scatters). Under the submission lock.
+    pub(crate) fn copy_queue_wait(&self, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+        // SAFETY: our copy queue and a live fence, at a value already
+        // signalled on another queue.
+        unsafe { self.copy_queue.Wait(fence, value) }
+    }
+
     /// Host queue `queue` runs nothing sent to it from here on before the
     /// copy queue has run everything sent to it so far ([`Host::copy_send`]):
     /// the copy queue's fence signalled behind what it was sent since its
@@ -9389,6 +9439,9 @@ impl Host {
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
     fn behind_copies(&self, queue: usize) {
+        // Behind the fed heap's scatter too, where it takes the heap's
+        // copies in place of the copy queue (`crate::heapscatter`).
+        crate::heapscatter::behind(&self.queues[queue], queue);
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
@@ -16021,6 +16074,7 @@ impl Meter {
         crate::sessionwatch::second(elapsed.as_secs_f64(), fps, gpu, draws);
         crate::heapfeed::line(frames);
         copy_line(frames);
+        crate::heapscatter::line(frames);
         presents_ahead_line();
         crate::shadow::back_line(frames);
         {
@@ -21392,6 +21446,14 @@ pub(crate) mod pix_test_support {
         // Second call on all-zero words leaves everything zero without panics.
         unsafe { harvest_and_zero_budget(words.as_mut_ptr() as usize) };
         assert_eq!(words, [0u32; 10]);
+    }
+
+    #[test]
+    fn small_and_heap_copy_total_excludes_heap_when_scattered() {
+        assert_eq!(small_and_heap_copy_total(0, 0, 15_000, true), 0);
+        assert_eq!(small_and_heap_copy_total(4, 2, 15_000, true), 6);
+        assert_eq!(small_and_heap_copy_total(0, 0, 15_000, false), 15_000);
+        assert_eq!(small_and_heap_copy_total(4, 2, 15_000, false), 15_006);
     }
 }
 
