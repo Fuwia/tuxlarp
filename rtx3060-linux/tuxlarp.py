@@ -2177,21 +2177,23 @@ class TuxlarpWindow(Adw.ApplicationWindow):
             else:
                 env["LARP_MFG_UNLOCKER"] = "0"
 
+        use_fast_path = self.sw_fast_path.get_active() and self.selected_runtime_profile() != "rc2"
         if self.sw_shader.get_active():
             env["LARP_LOOP_EXIT"] = "1"
             env["LARP_JOIN_EDGES"] = "1"
             env["LARP_W32_BARRIER_OPT"] = "1"
+            env["LARP_HOST_FLOAT"] = "1"
         else:
             env.pop("LARP_LOOP_EXIT", None)
             env.pop("LARP_JOIN_EDGES", None)
             env.pop("LARP_W32_BARRIER_OPT", None)
+            if not use_fast_path:
+                env.pop("LARP_HOST_FLOAT", None)
 
-        use_fast_path = self.sw_fast_path.get_active() and self.selected_runtime_profile() != "rc2"
         if use_fast_path:
             env["LARP_HOST_FLOAT"] = "1"
             env["LARP_SHADER_NATIVE16"] = "1"
         else:
-            env.pop("LARP_HOST_FLOAT", None)
             env.pop("LARP_SHADER_NATIVE16", None)
 
         if self.sw_ram.get_active():
