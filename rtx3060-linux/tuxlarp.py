@@ -2190,11 +2190,21 @@ class TuxlarpWindow(Adw.ApplicationWindow):
             if not use_fast_path:
                 env.pop("LARP_HOST_FLOAT", None)
 
+        # Isolate black-spot shader artifact: keep experimental opt_v2 off while keeping
+        # HOST_FLOAT + LOOP_EXIT + JOIN_EDGES + flat-vecs + rayquery active.
+        env["LARP_SHADER_OPT_V2"] = "0"
+
         if use_fast_path:
             env["LARP_HOST_FLOAT"] = "1"
             env["LARP_SHADER_NATIVE16"] = "1"
         else:
             env.pop("LARP_SHADER_NATIVE16", None)
+
+        # Audio stutter mitigation on 6C/12T CPU under WinePulse/PipeWire:
+        # 60ms PipeWire/Pulse buffer + highest XMA decoder priority + bypass CPU reverb.
+        env["PULSE_LATENCY_MSEC"] = "60"
+        env["LARP_XMA_PRIORITY"] = "2"
+        env["LARP_DSP_REVERB"] = "0"
 
         if self.sw_ram.get_active():
             env["LARP_KEEP_DRAWN_PIPELINES"] = "1"
@@ -2222,7 +2232,6 @@ class TuxlarpWindow(Adw.ApplicationWindow):
 
         for bad in (
             "LARP_PIPELINE_WAIT_MS",
-            "LARP_XMA_PRIORITY",
             "LARP_CARD_TIMES",
             "LARP_UPSCALER",
             "LARP_UPSCALER_SCALE",
