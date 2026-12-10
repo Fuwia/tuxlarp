@@ -2743,7 +2743,7 @@ mod tests {
         assert!(retired.len() >= REAPED_FROM);
 
         // Single batched `Order::retire_batch` produces all 40 in one `ready` Vec >= REAPED_FROM.
-        let mut order = Order { serial: 5, live: BTreeSet::new(), ended: VecDeque::new() };
+        let mut order = Order { serial: 5, live: BTreeSet::new(), ended: VecDeque::new(), ready: Vec::new() };
         // While a live list exists, the batch waits together.
         order.live.insert(5);
         let ready_while_live = order.retire_batch(retired);
@@ -2782,7 +2782,7 @@ mod tests {
         for p in 0..ALLOC_PAGES {
             init_page(&old_table, p);
         }
-        let old_order = Mutex::new(Order { serial: 1, live: BTreeSet::new(), ended: VecDeque::new() });
+        let old_order = Mutex::new(Order { serial: 1, live: BTreeSet::new(), ended: VecDeque::new(), ready: Vec::new() });
         let mut old_samples = Vec::with_capacity(ROUNDS);
         let mut old_allocs = 0usize;
         let mut old_bytes = 0usize;
@@ -2841,7 +2841,7 @@ mod tests {
             init_page(&new_table, p);
         }
         let cursor = AtomicUsize::new(0);
-        let new_order = Mutex::new(Order { serial: 1, live: BTreeSet::new(), ended: VecDeque::new() });
+        let new_order = Mutex::new(Order { serial: 1, live: BTreeSet::new(), ended: VecDeque::new(), ready: Vec::new() });
         let mut new_samples = Vec::with_capacity(ROUNDS);
         let mut new_allocs = 0usize;
         let mut new_bytes = 0usize;
