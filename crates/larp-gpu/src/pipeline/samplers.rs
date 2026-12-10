@@ -438,6 +438,13 @@ pub(crate) fn take_run_own() -> bool {
     RUN_OWN.replace(false)
 }
 
+/// Marks this thread as having observed a run-specific static sampler place,
+/// so a cached root signature hit or coalesced wait still prevents
+/// `super::manifest` from persisting non-reusable blob names.
+pub(crate) fn mark_run_own() {
+    RUN_OWN.set(true);
+}
+
 /// What [`places`] puts in this run's names, for the identity of the
 /// pipelines' warm manifest (`super::manifest`): nothing where the order does
 /// not matter, the order's places when [`prime`] made it whole or up to a

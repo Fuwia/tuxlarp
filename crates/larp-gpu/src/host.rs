@@ -127,6 +127,9 @@ pub(crate) struct Host {
     uma: bool,
     /// Whether the UMA adapter supports cache-coherent CPU/GPU access.
     cache_coherent_uma: bool,
+    /// Cached host root signatures and serialized blobs scoped to `device`,
+    /// so every `ID3D12RootSignature` COM reference releases when `Host` drops.
+    pub(crate) root_signatures: crate::pipeline::host::RootSignatureCache,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1167,16 +1170,22 @@ pub(crate) fn tick() {
     COARSE_MS.fetch_max(now_ms(), Ordering::Relaxed);
 }
 
+/// Coarse milliseconds since the first [`now_ms`] call (falls back to [`now_ms`]
+/// before [`tick`] first moves [`COARSE_MS`]).
+pub(crate) fn coarse_ms() -> u64 {
+    match COARSE_MS.load(Ordering::Relaxed) {
+        0 => now_ms(),
+        ms => ms,
+    }
+}
+
 /// This moment, for telling later how long ago it was ([`long_ago`]): the
 /// frames begun so far (high half, `crate::frame::current`) and tenths of a
 /// second since the start, by [`COARSE_MS`] (the clock itself until that is
 /// first moved). Host copies of title memory and host textures note when
 /// they were last used with it.
 pub(crate) fn moment() -> u64 {
-    let ms = match COARSE_MS.load(Ordering::Relaxed) {
-        0 => now_ms(),
-        ms => ms,
-    };
+    let ms = coarse_ms();
     (crate::frame::current() << 32) | ((ms / 100) & 0xffff_ffff)
 }
 
@@ -1354,6 +1363,7 @@ fn sweep() {
     crate::pieces::trim_uploads(finished, now);
     trim_host_list_spares(now);
     crate::allocators::trim_idle(now);
+    trim_card_work(now);
 }
 
 /// Sweeps shader-visible descriptor slots whose `VIEWS` table entry has ended
@@ -3749,6 +3759,7 @@ fn create() -> windows::core::Result<Host> {
             adapter,
             uma,
             cache_coherent_uma,
+            root_signatures: crate::pipeline::host::RootSignatureCache::default(),
         })
     }
 }
@@ -5083,6 +5094,8 @@ struct CardWork {
     differs: (ID3D12Resource, usize, u64),
     /// Where the pieces that differ are fetched to: PC memory, mapped.
     fetched: Option<(ID3D12Resource, usize, u64)>,
+    /// Last timestamp (ms) when `fetched` was allocated or used.
+    fetched_used_ms: u64,
     /// The dwords of `differs` taken by plans whose results were not read
     /// yet.
     taken: u32,
@@ -5140,6 +5153,115 @@ fn a_first_whole_hash_with_nothing_sent_is_ordered_before_card_copies() {
     assert!(card_sync_touches(true, false, false));
     assert!(!card_sync_touches(false, true, false), "no range and no first hash: no hash runs");
     assert!(!card_sync_touches(false, false, true), "no hashes: nothing reads the buffer");
+}
+
+fn card_work_fetched_idle(used_ms: u64, now: u64, idle_ms: u64) -> bool {
+    now.saturating_sub(used_ms) >= idle_ms
+}
+
+/// The plan/fence state [`trim_card_work`] checks before it may drop
+/// `CardWork::fetched`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CardWorkOutstanding {
+    /// `CardWork::taken`: dwords of `differs` reserved by plans whose
+    /// results were not read yet.
+    taken: u32,
+    /// `CardWork::out`: plans made and not done with (`Host::card_done`).
+    out: u32,
+    /// With the fetch inside flights: fetches the old way whose flights
+    /// have not all landed yet (`CardInflight::brought` not empty).
+    inflight_pending: bool,
+}
+
+impl CardWorkOutstanding {
+    fn of(work: &CardWork) -> Self {
+        Self {
+            taken: work.taken,
+            out: work.out,
+            inflight_pending: work.inflight.as_ref().is_some_and(|i| !i.brought.is_empty()),
+        }
+    }
+
+    fn idle(self) -> bool {
+        self.taken == 0 && self.out == 0 && !self.inflight_pending
+    }
+}
+
+/// Whether `CardWork::fetched` may be dropped: idle for `idle_ms` *and* no
+/// plan, result or flight outstanding. An old timestamp alone does not
+/// prove the readback is unreferenced (a plan may stay out longer than the
+/// idle window).
+fn card_work_fetched_trimmable(used_ms: u64, now: u64, idle_ms: u64, outstanding: CardWorkOutstanding) -> bool {
+    outstanding.idle() && card_work_fetched_idle(used_ms, now, idle_ms)
+}
+
+/// Drops `work.fetched` if it has been idle for several seconds and nothing
+/// is outstanding, freeing the readback staging allocation between bursts.
+///
+/// Fence invariant: `fetched` is only written by `Host::card_back`, which
+/// records the copy into it, signals the graphics fence and waits for that
+/// value *before* releasing the `CARD_WORK` lock, so once the lock is held
+/// here no copy into `fetched` is pending on the card. `out == 0` (every
+/// plan reached `Host::card_done`, i.e. its submission ran and its results
+/// were read), `taken == 0` (no reserved result dwords) and no flight with
+/// an old-way fetch still to land are additionally required, so no plan that
+/// could still call `card_back` (and expect the buffer) is in the air.
+fn trim_card_work(now: u64) {
+    const FETCHED_IDLE_MS: u64 = 5_000;
+    let idle_ms = ram_idle_ms(available_physical_ram()).min(FETCHED_IDLE_MS);
+    let dropped = {
+        let mut guard = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(work) = guard.as_mut() else {
+            return;
+        };
+        if work.fetched.is_some()
+            && card_work_fetched_trimmable(work.fetched_used_ms, now, idle_ms, CardWorkOutstanding::of(work))
+        {
+            work.fetched.take()
+        } else {
+            None
+        }
+    };
+    drop(dropped);
+}
+
+#[cfg(test)]
+mod card_work_tests {
+    use super::*;
+
+    #[test]
+    fn card_work_idle_check_respects_saturating_elapsed_window() {
+        assert!(!card_work_fetched_idle(1000, 1000, 5000));
+        assert!(!card_work_fetched_idle(1000, 5999, 5000));
+        assert!(card_work_fetched_idle(1000, 6000, 5000));
+        assert!(!card_work_fetched_idle(5000, 4000, 5000));
+    }
+
+    #[test]
+    fn card_work_trims_only_when_idle_and_nothing_outstanding() {
+        let none = CardWorkOutstanding::default();
+        assert!(card_work_fetched_trimmable(1000, 60_000, 5000, none));
+        assert!(!card_work_fetched_trimmable(1000, 2000, 5000, none));
+    }
+
+    #[test]
+    fn card_work_old_timestamp_with_outstanding_plan_keeps_fetched() {
+        // A timestamp far past the idle window must not trim while a plan
+        // is still out, its result dwords are reserved, or a flight with an
+        // old-way fetch has yet to land.
+        let old = (1000, 1_000_000, 5000);
+        for outstanding in [
+            CardWorkOutstanding { out: 1, ..Default::default() },
+            CardWorkOutstanding { taken: 64, ..Default::default() },
+            CardWorkOutstanding { inflight_pending: true, ..Default::default() },
+            CardWorkOutstanding { taken: 64, out: 2, inflight_pending: true },
+        ] {
+            assert!(
+                !card_work_fetched_trimmable(old.0, old.1, old.2, outstanding),
+                "fetched trimmed with {outstanding:?}"
+            );
+        }
+    }
 }
 
 pub(crate) fn root_param_constants(
@@ -10252,6 +10374,7 @@ impl Host {
                 pso,
                 differs: (differs, data as usize, RESULTS),
                 fetched: None,
+                fetched_used_ms: 0,
                 taken: 0,
                 out: 0,
                 inflight: if inflight_fetch() { self.make_card_inflight(RESULTS) } else { None },
@@ -11421,6 +11544,7 @@ impl Host {
                 work.fetched =
                     self.shared_buffer(Pool::ReadBack, size).map(|(buffer, data)| (buffer, data as usize, size));
             }
+            work.fetched_used_ms = coarse_ms();
             let Some((fetched, data, _)) = &work.fetched else {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
             };
@@ -19512,6 +19636,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {
+                crate::overlay::submitted(&panel, flown);
                 // Until the list that copies from it has run.
                 retire_release(0, panel);
             }

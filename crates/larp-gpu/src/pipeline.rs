@@ -223,6 +223,31 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    plan: OnceLock<Arc<host::Plan>>,
+}
+
+impl Translated {
+    /// Returns the shared binding plan computed once for this translation.
+    pub(crate) fn plan(&self) -> Arc<host::Plan> {
+        Arc::clone(self.plan.get_or_init(|| Arc::new(host::Plan::of(self))))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        host: larp_shader::emit::HostShader,
+        used: Vec<larp_shader::UsedResource>,
+    ) -> Self {
+        Self {
+            host,
+            used,
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced: false,
+            plan: OnceLock::new(),
+        }
+    }
 }
 
 impl Shader {
@@ -555,6 +580,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
+        plan: OnceLock::new(),
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
@@ -622,7 +648,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, plan: OnceLock::new() }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -1209,6 +1235,7 @@ pub(crate) fn prepare_host() {
 /// (`created::save`).
 pub fn save_pipeline_cache() {
     blobs::end();
+    host::report_root_signatures("the end");
     blobs::save_created();
 }
 
@@ -1216,6 +1243,13 @@ pub fn save_pipeline_cache() {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn blobs_report() {
     blobs::report();
+}
+
+/// The diagnostics report's line of the host root signature cache
+/// (`host::report_root_signatures`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn root_signatures_report() {
+    host::report_root_signatures("the diagnostics report");
 }
 
 /// Pixel programs translated (or taken from the cache) whose killed lanes go on with their

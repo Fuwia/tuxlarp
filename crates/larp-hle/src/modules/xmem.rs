@@ -21,7 +21,8 @@ use windows_sys::Win32::System::Memory::{
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery,
+    VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -84,7 +85,9 @@ fn records(kind: u32) -> bool {
 /// Bytes of `XMemAllocDefault` blocks not freed yet (outside 32-bit
 /// memory, which is a reservation above).
 static HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
-/// Bytes of physical pages allocated and not freed yet.
+/// Logical bytes of physical pages the title holds (`XMemAllocatePhysicalPages`
+/// minus `XMemFreePhysicalPages`), regardless of whether their section slices
+/// have been host-committed (`commit`) yet or remain mapped after free.
 static PHYSICAL_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// The committed private bytes of `reservations`; a reservation found
@@ -188,8 +191,9 @@ fn forget_walked_out(recorded: &[(usize, Reservation)], walked: &BTreeMap<usize,
     }
 }
 
-/// The title's own memory in use: what it committed of its `XMemVirtualAlloc`
-/// reservations, its `XMemAllocDefault` blocks and its physical pages. Walked
+/// The title's own memory in use: committed private bytes of its
+/// `XMemVirtualAlloc` reservations, its `XMemAllocDefault` blocks, and the
+/// logical bytes of physical pages it holds ([`PHYSICAL_BYTES`]). Walked
 /// again at most every 250 ms (the title asks often). When a walk is not
 /// complete ([`committed_private`]) the last complete figure stands, and is
 /// walked for again at the next asking; `None` before there is one.
@@ -215,9 +219,15 @@ fn title_used() -> Option<usize> {
     let Some(private) = private else {
         return last.map(|(_, used)| used);
     };
-    // `PHYSICAL_BYTES` counts every physical page the title holds, those of
-    // its alias pool too, which commit no memory of the process: so this
-    // can exceed the process' own committed figure.
+    // `PHYSICAL_BYTES` counts every physical page the title currently holds
+    // (`XMemAllocatePhysicalPages` minus `XMemFreePhysicalPages`), even when
+    // the underlying section slices have not been `MEM_COMMIT`ted on the host
+    // yet (unmapped non-alias slices on native Windows or untouched
+    // alias-pool pages) — unlike `XMemVirtualAlloc` reservations above, which
+    // count only `MEM_COMMIT`ted `MEM_PRIVATE` pages. Because
+    // reserved/unmapped physical pages commit no process memory until mapped
+    // (`commit`) or faulted, `title_used` can exceed the process's own
+    // `PagefileUsage` figure.
     let used = private + HEAP_BYTES.load(Ordering::Relaxed) + PHYSICAL_BYTES.load(Ordering::Relaxed);
     *last = Some((Instant::now(), used));
     Some(used)
@@ -719,10 +729,11 @@ const PAGE: usize = 64 << 10;
 /// A section, and which of its pages are committed (a bit each, in order;
 /// `commit`; all of them from the start in a section committed whole): once
 /// committed through any view, a page is committed for all.
-/// Then its bytes, which of its places hold a page, and whether it is the
-/// alias pool's ([`alias_pool_pages`]): a view of such a section is not
-/// committed when it is mapped.
-struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool);
+/// Then its byte length, which of its places hold a page or are mapped or
+/// stale ([`Places`]), whether it is the alias pool's
+/// ([`alias_pool_pages`]: a view of such a section is not committed when it
+/// is mapped), and whether freed unmapped slices are reclaimed for reuse.
+struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool, bool);
 
 /// The count of pages the title asks for its alias pool, 0 when not known
 /// ([`alias_pool_pages`]).
@@ -763,9 +774,10 @@ pub fn alias_pool_pages(count: usize) {
         //   by another library in the process is committed as well, and
         //   warned of below as the pool's: the address it names tells);
         // - a section committed whole has no reserved page;
-        // - a section made reserved because it could not be committed whole
-        //   has every page of a view committed (`commit`) before the change
-        //   that maps it ends, or the view is taken away again;
+        // - a section made reserved (on native Windows, or when it could not
+        //   be committed whole) has every page of a view committed (`commit`)
+        //   before the change that maps it ends, or the view is taken away
+        //   again;
         // - during a change, a fault inside it is waited out by
         //   `larp_gpu::title_memory_remapping`'s handler, which is registered
         //   after this one (at the first change; this one before the title
@@ -773,7 +785,7 @@ pub fn alias_pool_pages(count: usize) {
         // The state test also keeps a committed page, whatever protection
         // another part of the layer set on it, from being committed again
         // read-write: its fault is not this handler's.
-        use windows_sys::Win32::System::Memory::{MEM_MAPPED, VirtualQuery};
+        use windows_sys::Win32::System::Memory::MEM_MAPPED;
         let page = at & !0xFFF;
         // SAFETY: MEMORY_BASIC_INFORMATION is plain data.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -810,36 +822,187 @@ pub fn alias_pool_pages(count: usize) {
 }
 
 
-/// Which places of a section (64 KiB each, in order) hold a page, a bit
-/// each, and where the search for a free one starts.
+/// Which places of a section (64 KiB each, in order) hold a page, have
+/// ever been handed out, are stale after reuse and need zeroing before
+/// exposure, how many views map each place, and where the search for a
+/// free one starts.
 #[derive(Default)]
 struct Places {
     taken: Vec<u64>,
+    used: Vec<u64>,
+    stale: Vec<u64>,
+    mapped: Vec<u32>,
     next: usize,
+}
+
+fn has_bit(words: &[u64], i: usize) -> bool {
+    words.get(i / 64).is_some_and(|w| (w >> (i % 64)) & 1 != 0)
+}
+
+fn set_bit(words: &mut Vec<u64>, n: usize, i: usize) -> bool {
+    if words.is_empty() {
+        *words = vec![0; n.div_ceil(64)];
+    }
+    let Some(word) = words.get_mut(i / 64) else {
+        return false;
+    };
+    let mask = 1u64 << (i % 64);
+    let prev = (*word & mask) != 0;
+    *word |= mask;
+    prev
+}
+
+fn clear_bit(words: &mut [u64], i: usize) -> bool {
+    let Some(word) = words.get_mut(i / 64) else {
+        return false;
+    };
+    let mask = 1u64 << (i % 64);
+    let prev = (*word & mask) != 0;
+    *word &= !mask;
+    prev
+}
+
+/// How physical-page sections and freed slice placements behave for the host:
+/// native Windows (`!on_wine()`) reserves sections lazily (`SEC_RESERVE`) and
+/// reclaims freed unmapped slices; Wine/Proton keeps `main`'s upfront
+/// `SEC_COMMIT` allocation and non-reusing placement until Proton A/B is
+/// measured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PhysicalPolicy {
+    reserve_sections: bool,
+    reuse_freed_slices: bool,
+}
+
+impl PhysicalPolicy {
+    const fn for_host(wine: bool) -> Self {
+        Self {
+            reserve_sections: !wine,
+            reuse_freed_slices: !wine,
+        }
+    }
+
+    fn section_flags(self, pool: bool) -> (u32, bool) {
+        if pool || self.reserve_sections {
+            (SEC_RESERVE, false)
+        } else {
+            (SEC_COMMIT, true)
+        }
+    }
+}
+
+impl Places {
+    fn take(&mut self, n: usize, wanted: Option<usize>, reuse: bool) -> usize {
+        if n == 0 {
+            return 0;
+        }
+        if self.taken.is_empty() {
+            self.taken = vec![0; n.div_ceil(64)];
+        }
+        let is_free = |places: &Places, i: usize| {
+            !has_bit(&places.taken, i) && (!reuse || places.mapped.get(i).copied().unwrap_or(0) == 0)
+        };
+        let at = match wanted.filter(|&i| i < n && is_free(self, i)) {
+            Some(i) => i,
+            None => {
+                while self.next < n && !is_free(self, self.next) {
+                    self.next += 1;
+                }
+                self.next.min(n - 1)
+            }
+        };
+        // Mark a previously handed-out slice stale only when reallocated after
+        // all prior views unmapped, so remapping a still-mapped freed slice
+        // never zeroes data still visible through its existing view.
+        let was_taken = set_bit(&mut self.taken, n, at);
+        if reuse && !was_taken && set_bit(&mut self.used, n, at) {
+            set_bit(&mut self.stale, n, at);
+        }
+        at
+    }
+
+    fn give(&mut self, at: usize) {
+        if clear_bit(&mut self.taken, at) && self.mapped.get(at).copied().unwrap_or(0) == 0 {
+            self.next = self.next.min(at);
+        }
+    }
+
+    fn view_added(&mut self, n: usize, start: usize, count: usize) {
+        if self.mapped.is_empty() {
+            self.mapped = vec![0; n];
+        }
+        for i in start..start.saturating_add(count).min(n) {
+            self.mapped[i] += 1;
+        }
+    }
+
+    fn view_removed(&mut self, start: usize, count: usize) {
+        for i in start..start.saturating_add(count).min(self.mapped.len()) {
+            self.mapped[i] = self.mapped[i].saturating_sub(1);
+            if self.mapped[i] == 0 && !self.taken.is_empty() && !has_bit(&self.taken, i) {
+                self.next = self.next.min(i);
+            }
+        }
+    }
+
+    fn clear_stale_range(&mut self, start: usize, count: usize) -> Vec<usize> {
+        if self.stale.is_empty() {
+            return Vec::new();
+        }
+        let mut stale = Vec::new();
+        for i in start..start.saturating_add(count) {
+            if clear_bit(&mut self.stale, i) {
+                stale.push(i);
+            }
+        }
+        stale
+    }
 }
 
 impl Section {
     /// Takes a place for a page: `wanted` if it is in the section and
-    /// free, else the first free one. There is one for every page of the
-    /// allocation, and none is given back.
+    /// free, else the first free one. When reuse is enabled (`!on_wine()`),
+    /// freed places are returned by [`Self::give`] once no view maps them.
     fn take(&self, wanted: Option<usize>) -> usize {
-        let n = self.2 / PAGE;
-        let mut places = self.3.lock().unwrap_or_else(|e| e.into_inner());
-        if places.taken.is_empty() {
-            places.taken = vec![0; n.div_ceil(64)];
+        self.3.lock().unwrap_or_else(|e| e.into_inner()).take(self.2 / PAGE, wanted, self.5)
+    }
+
+    /// Returns a freed page's place bit in [`Places::taken`] for reuse when
+    /// enabled. If a view still maps it, [`Self::view_removed`] rewinds
+    /// `next` when the last view is unmapped.
+    fn give(&self, at: usize) {
+        if !self.5 {
+            return;
         }
-        let free = |places: &Places, i: usize| places.taken[i / 64] >> (i % 64) & 1 == 0;
-        let at = match wanted.filter(|&i| i < n && free(&places, i)) {
-            Some(i) => i,
-            None => {
-                while places.next < n && !free(&places, places.next) {
-                    places.next += 1;
-                }
-                places.next.min(n.saturating_sub(1))
-            }
-        };
-        places.taken[at / 64] |= 1 << (at % 64);
-        at
+        self.3.lock().unwrap_or_else(|e| e.into_inner()).give(at);
+    }
+
+    /// Notes that a view now maps `count` slices starting at `start`.
+    fn view_added(&self, start: usize, count: usize) {
+        if !self.5 {
+            return;
+        }
+        self.3.lock().unwrap_or_else(|e| e.into_inner()).view_added(self.2 / PAGE, start, count);
+    }
+
+    /// Notes that a view over `count` slices starting at `start` was removed,
+    /// rewinding `next` for any already-freed slice whose last view went away.
+    fn view_removed(&self, start: usize, count: usize) {
+        if !self.5 {
+            return;
+        }
+        self.3.lock().unwrap_or_else(|e| e.into_inner()).view_removed(start, count);
+    }
+
+    /// Claims and clears stale bits in `start..start + count` so the caller
+    /// zeroes reused slices before exposing them.
+    fn take_stale(&self, start: usize, count: usize) -> Vec<usize> {
+        if !self.5 {
+            return Vec::new();
+        }
+        self.3
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_stale_range(start, count)
     }
 }
 
@@ -1009,6 +1172,15 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     count: *mut usize,
     pages: *mut usize,
 ) -> BOOL {
+    allocate_physical(flags, count, pages, PhysicalPolicy::for_host(larp_gpu::on_wine()))
+}
+
+fn allocate_physical(
+    flags: u64,
+    count: *mut usize,
+    pages: *mut usize,
+    policy: PhysicalPolicy,
+) -> BOOL {
     if count.is_null() || pages.is_null() {
         return 0;
     }
@@ -1017,12 +1189,12 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, committed whole. Under
-    // Wine it is a sparse file, free until touched; on Windows it is
-    // charged to the commit limit at once, and the title asks for 6.1 GiB
-    // at a time, which a busy host may not have (errors 1450, 1455): then a
-    // reserved section, its pages committed when first mapped or written
-    // (`commit`).
+    // On native Windows (`!on_wine()`), use a pagefile-backed `SEC_RESERVE`
+    // section committed lazily as views are mapped (`commit`) or on touch for
+    // the alias pool (`alias_pool_pages`), avoiding charging multi-GiB
+    // allocations against the host commit limit upfront. Under Wine/Proton,
+    // keep `main`'s `SEC_COMMIT` upfront allocation (a sparse file, free until
+    // touched; falling back to `SEC_RESERVE` on failure).
     let make = |kind| {
         // SAFETY: plain section creation.
         unsafe {
@@ -1037,9 +1209,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         }
     };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !pool && !handle.is_null();
-    if !whole && !pool {
+    let (initial_kind, try_whole) = policy.section_flags(pool);
+    let mut handle = make(initial_kind);
+    let whole = try_whole && !handle.is_null();
+    if try_whole && handle.is_null() {
         let error = std::io::Error::last_os_error();
         tracing::warn!(
             n,
@@ -1060,9 +1233,18 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages: allocated"
     );
-    // Every page of a section committed whole is committed.
-    let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
-    let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
+    // Every page of a section committed whole is committed upfront.
+    let committed = (0..n.div_ceil(64))
+        .map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 }))
+        .collect();
+    let section = Arc::new(Section(
+        handle,
+        committed,
+        size,
+        Mutex::default(),
+        pool,
+        policy.reuse_freed_slices,
+    ));
     PHYSICAL_BYTES.fetch_add(size, Ordering::Relaxed);
     let mut physical = physical();
     let first = physical.next_page;
@@ -1082,6 +1264,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
 const FRAMES: usize = PAGE >> 12;
 
 /// Pages still mapped stay readable through their views until unmapped.
+/// Their logical count is subtracted from [`PHYSICAL_BYTES`] immediately,
+/// while on native Windows (`!on_wine()`) any mapped backing `SEC_RESERVE`
+/// slice stays unavailable for reuse ([`Places::give`]) until every view
+/// mapping it unmaps.
 pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> BOOL {
     if pages.is_null() {
         return 0;
@@ -1089,8 +1275,11 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     let mut physical = physical();
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
-        if physical.pages.remove(&unsafe { *pages.add(i) }).is_some() {
+        if let Some(page) = physical.pages.remove(&unsafe { *pages.add(i) }) {
             PHYSICAL_BYTES.fetch_sub(PAGE, Ordering::Relaxed);
+            if let Some(place) = page.place {
+                page.section.give(place);
+            }
         }
     }
     1
@@ -1217,8 +1406,8 @@ fn count_change(n: usize, map: bool) {
 /// For the alias pool's layout on the host and its diagnostics line
 /// (`larp_gpu::regions::pool_pages`, `log_pool`): each 64 KiB page of `[from, to)` a view shows now, as its address and
 /// the physical page it shows, named by its section and its place there
-/// ([`Physical::slice`]: one place for each page, kept while the page
-/// lives). The views are what is mapped, so nothing more is kept for it.
+/// ([`Physical::slice`]: one place per live page, reclaimed on native Windows
+/// once freed and all its views have unmapped). The views are what is mapped, so nothing more is kept for it.
 /// `false`, with nothing listed, while a mapping call holds the table: the
 /// askers hold locks of `larp_gpu`'s and do not wait for one (a mapping
 /// call waits for the title memory's readers under the table's lock).
@@ -1425,9 +1614,10 @@ fn joins(physical: &Physical, from: usize, to: usize) -> (usize, usize) {
 /// told so (`larp_gpu::title_memory_view_again`: as for what stays of a
 /// view `unmap` cuts).
 fn lift(physical: &mut Physical, at: usize) {
-    let Some((size, _)) = physical.views.remove(&at) else {
+    let Some((size, slice)) = physical.views.remove(&at) else {
         return;
     };
+    slice.section.view_removed(slice.index, size / PAGE);
     larp_gpu::title_memory_view_again(at, size);
     // SAFETY: a view we mapped; it becomes a placeholder again.
     let unmapped = larp_gpu::mapping_call(true, || unsafe {
@@ -1585,44 +1775,85 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     // What the range shows now: what the GPU side reads in place, and the
     // addresses that show the same bytes (`larp_gpu` `titleviews`).
     larp_gpu::title_memory_view(base, len, slice.section.0 as usize, (slice.index * PAGE) as u64);
-    physical.views.insert(base, (len, slice));
+    slice.section.view_added(slice.index, len / PAGE);
+    if let Some((old_len, old_slice)) = physical.views.insert(base, (len, slice)) {
+        old_slice.section.view_removed(old_slice.index, old_len / PAGE);
+    }
     larp_gpu::title_memory_view_call(true, len / PAGE, physical.views.len());
     true
 }
 
 /// Commits the section pages a view shows, `slice` and those after it (once
 /// per page, whichever view: a page committed through one view is committed
-/// in the section, for all).
+/// in the section, for all), and zeroes any reused stale slices before they
+/// are exposed.
 fn commit(base: usize, len: usize, slice: &Slice) -> bool {
     use std::sync::atomic::Ordering::{Acquire, Release};
-    let pages = slice.index..slice.index + len.div_ceil(PAGE);
-    if slice.section.4 {
-        return true;
-    }
-    let committed = &slice.section.1;
-    if pages.clone().all(|i| committed[i / 64].load(Acquire) >> (i % 64) & 1 != 0) {
-        return true;
-    }
-    // SAFETY: `[base, base + len)` is a view of a reserved section.
-    if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
-        for i in pages {
-            committed[i / 64].fetch_or(1 << (i % 64), Release);
+    let count = len.div_ceil(PAGE);
+    let pages = slice.index..slice.index + count;
+    if !slice.section.4 {
+        let committed = &slice.section.1;
+        if !pages.clone().all(|i| committed[i / 64].load(Acquire) >> (i % 64) & 1 != 0) {
+            // SAFETY: `[base, base + len)` is a view of a reserved section.
+            if unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(ERROR_COMMITMENT_LIMIT as i32) {
+                    let mut info = PERFORMANCE_INFORMATION {
+                        cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
+                        ..Default::default()
+                    };
+                    // SAFETY: the buffer and size describe a writable PERFORMANCE_INFORMATION.
+                    let queried = unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0;
+                    larp_loader::log_crash(&commit_limit_message(len, &error, queried.then_some(&info)));
+                } else {
+                    tracing::warn!(len, %error, "physical pages: committing failed");
+                }
+                return false;
+            }
+            for i in pages {
+                committed[i / 64].fetch_or(1 << (i % 64), Release);
+            }
         }
-        return true;
     }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() == Some(ERROR_COMMITMENT_LIMIT as i32) {
-        let mut info = PERFORMANCE_INFORMATION {
-            cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
-            ..Default::default()
+    for idx in slice.section.take_stale(slice.index, count) {
+        let addr = base + (idx - slice.index) * PAGE;
+        if slice.section.4 {
+            zero_committed_subpages(addr, PAGE);
+        } else {
+            // SAFETY: `[addr, addr + PAGE)` is a committed, `PAGE_READWRITE`
+            // slice inside the freshly mapped view.
+            unsafe { std::ptr::write_bytes(addr as *mut u8, 0, PAGE) };
+        }
+    }
+    true
+}
+
+/// Zeroes only already-committed subpages inside `[base, base + len)` so
+/// untouched alias-pool pages remain `MEM_RESERVE`.
+fn zero_committed_subpages(base: usize, len: usize) {
+    let end = base + len;
+    let mut at = base;
+    while at < end {
+        // SAFETY: `MEMORY_BASIC_INFORMATION` is plain data.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: queries our own mapped view range.
+        let got = unsafe {
+            VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
         };
-        // SAFETY: the buffer and size describe a writable PERFORMANCE_INFORMATION.
-        let queried = unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0;
-        larp_loader::log_crash(&commit_limit_message(len, &error, queried.then_some(&info)));
-    } else {
-        tracing::warn!(len, %error, "physical pages: committing failed");
+        if got == 0 || info.RegionSize == 0 {
+            break;
+        }
+        let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        let span = region_end.saturating_sub(at).min(end - at);
+        if span == 0 {
+            break;
+        }
+        if info.State == MEM_COMMIT {
+            // SAFETY: `[at, at + span)` is committed inside a `PAGE_READWRITE` view.
+            unsafe { std::ptr::write_bytes(at as *mut u8, 0, span) };
+        }
+        at += span;
     }
-    false
 }
 
 fn commit_limit_message(
@@ -1698,6 +1929,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
+        slice.section.view_removed(slice.index, size / PAGE);
         // The part that goes shows nothing from here on; the rest is mapped
         // again below at the same addresses and shows what it showed: the
         // GPU side gives up its guards there (the new views are read-write)
@@ -1873,6 +2105,507 @@ pub(crate) fn release_module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn places_reclaim_freed_slices_only_after_views_unmap() {
+        let n = 4;
+        let mut places = Places::default();
+
+        // Take places 0 and 1, with view mapping still active on place 0.
+        assert_eq!(places.take(n, Some(0), true), 0);
+        places.view_added(n, 0, 1);
+        assert_eq!(places.take(n, Some(1), true), 1);
+        places.view_added(n, 1, 1);
+
+        // Giving place 0 while mapped must NOT make it reusable yet.
+        places.give(0);
+        assert_eq!(places.take(n, Some(0), true), 2);
+
+        // Once place 0's view unmaps, next rewinds and place 0 becomes reusable.
+        places.view_removed(0, 1);
+        assert_eq!(places.next, 0);
+        assert_eq!(places.take(n, None, true), 0);
+
+        // Stacked views require matching removals before reuse.
+        places.view_added(n, 0, 1);
+        places.view_added(n, 0, 1);
+        places.give(0);
+        places.view_removed(0, 1);
+        assert_eq!(places.take(n, Some(0), true), 3);
+        places.view_removed(0, 1);
+        assert_eq!(places.take(n, None, true), 0);
+    }
+
+    #[test]
+    fn places_handle_out_of_bounds_give_and_multi_word_bitmap() {
+        let n = 70;
+        let mut places = Places::default();
+        places.give(10_000);
+
+        for i in 0..n {
+            assert_eq!(places.take(n, None, true), i);
+        }
+        places.give(67);
+        assert_eq!(places.take(n, None, true), 67);
+        places.give(3);
+        assert_eq!(places.take(n, Some(69), true), 3);
+    }
+
+    #[test]
+    fn places_mark_reused_slices_stale_only_when_reallocated() {
+        let n = 4;
+        let mut places = Places::default();
+
+        // First allocation is never stale.
+        assert_eq!(places.take(n, Some(0), true), 0);
+        assert!(places.clear_stale_range(0, 1).is_empty());
+
+        // Freeing while mapped must NOT mark the still-mapped slice stale.
+        places.view_added(n, 0, 1);
+        places.give(0);
+        assert!(places.clear_stale_range(0, 1).is_empty());
+        assert_eq!(places.take(n, Some(0), true), 1);
+
+        // Once unmapped and reallocated, slice 0 becomes stale until claimed.
+        places.view_removed(0, 1);
+        assert_eq!(places.take(n, Some(0), true), 0);
+        assert_eq!(places.clear_stale_range(0, 1), vec![0]);
+        assert!(places.clear_stale_range(0, 1).is_empty());
+
+        // A second reuse cycle marks it stale again.
+        places.give(0);
+        assert_eq!(places.take(n, Some(0), true), 0);
+        assert_eq!(places.clear_stale_range(0, 1), vec![0]);
+    }
+
+    #[test]
+    fn on_wine_gates_reserve_sections_and_slice_reuse() {
+        let native = PhysicalPolicy::for_host(false);
+        assert_eq!(native, PhysicalPolicy { reserve_sections: true, reuse_freed_slices: true });
+        assert_eq!(native.section_flags(false), (SEC_RESERVE, false));
+        assert_eq!(native.section_flags(true), (SEC_RESERVE, false));
+
+        let wine = PhysicalPolicy::for_host(true);
+        assert_eq!(wine, PhysicalPolicy { reserve_sections: false, reuse_freed_slices: false });
+        assert_eq!(wine.section_flags(false), (SEC_COMMIT, true));
+        assert_eq!(wine.section_flags(true), (SEC_RESERVE, false));
+
+        // Verify runtime helper agrees with a direct ntdll wine_get_version lookup.
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups in ntdll, always loaded.
+        let expected_wine = unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        };
+        assert_eq!(larp_gpu::on_wine(), expected_wine);
+        assert_eq!(larp_gpu::on_wine(), expected_wine);
+
+        // Non-reusing Section (Wine path) never reclaims freed slices or allocates reuse bitmaps.
+        let make_section = |reuse: bool| {
+            // SAFETY: creates a plain reserved section for placement gating checks.
+            let handle = unsafe {
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    std::ptr::null(),
+                    PAGE_READWRITE | SEC_RESERVE,
+                    0,
+                    (4 * PAGE) as u32,
+                    std::ptr::null(),
+                )
+            };
+            assert!(!handle.is_null());
+            Section(
+                handle,
+                vec![std::sync::atomic::AtomicU64::new(0)].into_boxed_slice(),
+                4 * PAGE,
+                Mutex::default(),
+                false,
+                reuse,
+            )
+        };
+
+        let wine_section = make_section(wine.reuse_freed_slices);
+        assert_eq!(wine_section.take(Some(0)), 0);
+        wine_section.view_added(0, 1);
+        wine_section.view_removed(0, 1);
+        wine_section.give(0);
+        assert_eq!(wine_section.take(Some(0)), 1);
+        assert!(wine_section.take_stale(0, 4).is_empty());
+        {
+            let places = wine_section.3.lock().unwrap();
+            assert!(places.used.is_empty());
+            assert!(places.stale.is_empty());
+            assert!(places.mapped.is_empty());
+        }
+
+        let native_section = make_section(native.reuse_freed_slices);
+        assert_eq!(native_section.take(Some(0)), 0);
+        native_section.view_added(0, 1);
+        native_section.view_removed(0, 1);
+        native_section.give(0);
+        assert_eq!(native_section.take(Some(0)), 0);
+        assert_eq!(native_section.take_stale(0, 1), vec![0]);
+    }
+
+    /// Serializes tests that allocate or free physical pages while another
+    /// test asserts exact `PHYSICAL_BYTES` deltas.
+    static PHYSICAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct PhysicalTestGuard {
+        base: usize,
+        len: usize,
+        pages: Vec<usize>,
+    }
+
+    impl PhysicalTestGuard {
+        fn reserve_and_allocate(
+            slot_pages: usize,
+            page_count: usize,
+            policy: Option<PhysicalPolicy>,
+        ) -> (Self, *mut c_void, Vec<usize>) {
+            let len = slot_pages * PAGE;
+            let addr = XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                len,
+                MEM_RESERVE | PAGES_64K,
+                0,
+                PAGE_NOACCESS,
+            );
+            assert!(!addr.is_null(), "XMemVirtualAlloc placeholder reservation failed");
+            let mut guard = Self {
+                base: addr as usize,
+                len,
+                pages: Vec::new(),
+            };
+
+            let mut count = page_count;
+            let mut pages = vec![0usize; page_count];
+            let ok = match policy {
+                Some(policy) => allocate_physical(0, &mut count, pages.as_mut_ptr(), policy),
+                None => XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()),
+            };
+            assert_eq!(ok, 1);
+            assert_eq!(count, page_count);
+            guard.pages = pages.clone();
+            (guard, addr, pages)
+        }
+
+        fn free_page(&mut self, page: usize) {
+            assert_eq!(XMemFreePhysicalPages(1, &page), 1);
+            self.pages.retain(|&p| p != page);
+        }
+    }
+
+    impl Drop for PhysicalTestGuard {
+        fn drop(&mut self) {
+            if self.base != 0 {
+                XMemMapPhysicalPages(
+                    self.base as *mut c_void,
+                    self.len / PAGE,
+                    std::ptr::null(),
+                );
+                let mut phys = physical();
+                join(&mut phys, self.base, self.len);
+                phys.reservations.remove(&self.base);
+                phys.placeholders.forget(self.base, self.len);
+                drop(phys);
+                // SAFETY: `self.base` was coalesced back to one placeholder reservation.
+                unsafe { VirtualFree(self.base as *mut c_void, 0, MEM_RELEASE) };
+            }
+            if !self.pages.is_empty() {
+                XMemFreePhysicalPages(self.pages.len(), self.pages.as_ptr());
+            }
+        }
+    }
+
+    #[test]
+    fn reused_physical_slice_is_zeroed_before_exposure() {
+        let _lock = PHYSICAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut guard, addr, pages) = PhysicalTestGuard::reserve_and_allocate(2, 4, None);
+        let base = addr as usize;
+
+        // 1. Write stale bytes into page 0, unmap it, and free it.
+        assert_eq!(XMemMapPhysicalPages(addr, 1, &pages[0]), addr);
+        // SAFETY: `[addr, addr + PAGE)` is a mapped `PAGE_READWRITE` page.
+        unsafe { std::slice::from_raw_parts_mut(addr.cast::<u8>(), PAGE).fill(0xA5) };
+        assert_eq!(XMemMapPhysicalPages(addr, 1, std::ptr::null()), addr);
+        guard.free_page(pages[0]);
+
+        // 2. Sibling page 1 reuses slice 0 on native Windows and must see zeroed memory, not 0xA5.
+        assert_eq!(XMemMapPhysicalPages(addr, 1, &pages[1]), addr);
+        if !larp_gpu::on_wine() {
+            assert_eq!(physical().placed(pages[1]).map(|s| s.index), Some(0));
+        }
+        // SAFETY: `[addr, addr + PAGE)` is a mapped `PAGE_READWRITE` page.
+        let slice1 = unsafe { std::slice::from_raw_parts(addr.cast::<u8>(), PAGE) };
+        assert!(slice1.iter().all(|&b| b == 0), "reused slice leaked stale bytes");
+
+        // 3. Aliasing live page 1 at slot 1 preserves its written bytes.
+        // SAFETY: `[addr, addr + PAGE)` is writable.
+        unsafe { std::slice::from_raw_parts_mut(addr.cast::<u8>(), PAGE).fill(0x5A) };
+        let slot1 = (base + PAGE) as *mut c_void;
+        assert_eq!(XMemMapPhysicalPages(slot1, 1, &pages[1]), slot1);
+        // SAFETY: `[slot1, slot1 + PAGE)` aliases live page 1.
+        let alias1 = unsafe { std::slice::from_raw_parts(slot1.cast::<u8>(), PAGE) };
+        assert!(alias1.iter().all(|&b| b == 0x5A), "aliasing live page clobbered its bytes");
+
+        // 4. Freeing page 1 while slot 0 stays mapped keeps slice 0 intact and unavailable
+        //    for reuse until slot 0 unmaps; page 2 takes slice 1 instead.
+        assert_eq!(XMemMapPhysicalPages(slot1, 1, std::ptr::null()), slot1);
+        guard.free_page(pages[1]);
+        assert_eq!(XMemMapPhysicalPages(slot1, 1, &pages[2]), slot1);
+        // SAFETY: `[addr, addr + PAGE)` stays readable while mapped after free.
+        let still_mapped = unsafe { std::slice::from_raw_parts(addr.cast::<u8>(), PAGE) };
+        assert!(still_mapped.iter().all(|&b| b == 0x5A));
+        // SAFETY: `[slot1, slot1 + PAGE)` is a mapped `PAGE_READWRITE` page.
+        let slice2_ro = unsafe { std::slice::from_raw_parts(slot1.cast::<u8>(), PAGE) };
+        assert!(slice2_ro.iter().all(|&b| b == 0));
+        // SAFETY: `[slot1, slot1 + PAGE)` is writable.
+        unsafe { std::slice::from_raw_parts_mut(slot1.cast::<u8>(), PAGE).fill(0x3C) };
+
+        // 5. Unmap slot 0 and map page 3 there: `map_joined` joins reused slice 0 with live
+        //    neighbour slice 1 (`pages[2]`). Slice 0 must be zeroed while slice 1 keeps 0x3C.
+        assert_eq!(XMemMapPhysicalPages(addr, 1, std::ptr::null()), addr);
+        assert_eq!(XMemMapPhysicalPages(addr, 1, &pages[3]), addr);
+        // SAFETY: `[addr, addr + 2 * PAGE)` is mapped as a joined `PAGE_READWRITE` view.
+        let view0 = unsafe { std::slice::from_raw_parts(addr.cast::<u8>(), PAGE) };
+        let view1 = unsafe { std::slice::from_raw_parts(slot1.cast::<u8>(), PAGE) };
+        assert!(view0.iter().all(|&b| b == 0), "reused slice in joined view leaked stale bytes");
+        assert!(view1.iter().all(|&b| b == 0x3C), "live neighbour in joined view was zeroed");
+    }
+
+    #[test]
+    fn a_freed_slice_is_reused_only_once_no_view_shows_it() {
+        let _lock = PHYSICAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut guard, addr, pages) =
+            PhysicalTestGuard::reserve_and_allocate(2, 5, Some(PhysicalPolicy::for_host(false)));
+        let slot1 = (addr as usize + PAGE) as *mut c_void;
+
+        // 1. Map page 0 at both slots (`map` -> `view_added` records two active views on slice 0).
+        assert_eq!(XMemMapPhysicalPages(addr, 1, &pages[0]), addr);
+        assert_eq!(physical().placed(pages[0]).map(|s| s.index), Some(0));
+        // SAFETY: `[addr, addr + PAGE)` is a mapped `PAGE_READWRITE` page.
+        unsafe { std::slice::from_raw_parts_mut(addr.cast::<u8>(), PAGE).fill(0xAA) };
+        assert_eq!(XMemMapPhysicalPages(slot1, 1, &pages[0]), slot1);
+
+        // 2. Unmap slot 0 (`unmap` -> `view_removed`) and free page 0 (`XMemFreePhysicalPages` ->
+        //    `give`). While `slot1` still shows slice 0, slice 0 stays pinned and `pages[1]`
+        //    must take slice 1 instead of zeroing or overwriting `slot1`.
+        assert_eq!(XMemMapPhysicalPages(addr, 1, std::ptr::null()), addr);
+        guard.free_page(pages[0]);
+        assert_eq!(XMemMapPhysicalPages(addr, 1, &pages[1]), addr);
+        assert_eq!(physical().placed(pages[1]).map(|s| s.index), Some(1));
+        // SAFETY: `[slot1, slot1 + PAGE)` still maps freed `pages[0]`'s slice untouched.
+        assert!(
+            unsafe { std::slice::from_raw_parts(slot1.cast::<u8>(), PAGE) }
+                .iter()
+                .all(|&b| b == 0xAA)
+        );
+
+        // 3. Unmap the last view (`slot1`): `view_removed` drops the last view count and rewinds
+        //    `next` to 0, so `pages[2]` (with `slot1`'s wanted slice 1 held by `pages[1]`)
+        //    reuses slice 0 and sees zeroed memory.
+        assert_eq!(XMemMapPhysicalPages(slot1, 1, std::ptr::null()), slot1);
+        assert_eq!(XMemMapPhysicalPages(slot1, 1, &pages[2]), slot1);
+        assert_eq!(physical().placed(pages[2]).map(|s| s.index), Some(0));
+        // SAFETY: `[slot1, slot1 + PAGE)` is a mapped `PAGE_READWRITE` page.
+        assert!(
+            unsafe { std::slice::from_raw_parts(slot1.cast::<u8>(), PAGE) }
+                .iter()
+                .all(|&b| b == 0)
+        );
+
+        // 4. Reverse order (`unmap` before `XMemFreePhysicalPages`): unmapping alone leaves
+        //    slice 0 unavailable while `pages[2]` is still held (`pages[3]` takes slice 2), and
+        //    freeing `pages[2]` (`give`) makes slice 0 reusable for `pages[4]`.
+        assert_eq!(XMemMapPhysicalPages(slot1, 1, std::ptr::null()), slot1);
+        assert_eq!(XMemMapPhysicalPages(slot1, 1, &pages[3]), slot1);
+        assert_eq!(physical().placed(pages[3]).map(|s| s.index), Some(2));
+        assert_eq!(XMemMapPhysicalPages(slot1, 1, std::ptr::null()), slot1);
+        guard.free_page(pages[2]);
+        assert_eq!(XMemMapPhysicalPages(slot1, 1, &pages[4]), slot1);
+        assert_eq!(physical().placed(pages[4]).map(|s| s.index), Some(0));
+    }
+
+    #[test]
+    fn physical_pages_follow_the_host() {
+        let _lock = PHYSICAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let wine = larp_gpu::on_wine();
+        let expected = PhysicalPolicy::for_host(wine);
+
+        // `XMemAllocatePhysicalPages` must apply the host's `PhysicalPolicy` from `on_wine()`.
+        let (mut guard, addr, pages) = PhysicalTestGuard::reserve_and_allocate(1, 2, None);
+        let section = {
+            let phys = physical();
+            phys.pages[&pages[0]].section.clone()
+        };
+        assert_eq!(section.5, expected.reuse_freed_slices);
+        if expected.reserve_sections {
+            assert_eq!(section.1[0].load(Ordering::Relaxed), 0);
+        }
+
+        assert_eq!(XMemMapPhysicalPages(addr, 1, &pages[0]), addr);
+        assert_eq!(physical().placed(pages[0]).map(|s| s.index), Some(0));
+        assert_eq!(XMemMapPhysicalPages(addr, 1, std::ptr::null()), addr);
+        guard.free_page(pages[0]);
+        assert_eq!(XMemMapPhysicalPages(addr, 1, &pages[1]), addr);
+        assert_eq!(
+            physical().placed(pages[1]).map(|s| s.index),
+            Some(usize::from(wine)),
+        );
+
+        // Exercise the opposite policy explicitly through `allocate_physical` so both host
+        // policies' end-to-end section and reuse wiring are pinned on any host.
+        let (mut other_guard, other_addr, other_pages) =
+            PhysicalTestGuard::reserve_and_allocate(1, 2, Some(PhysicalPolicy::for_host(!wine)));
+        let other_section = {
+            let phys = physical();
+            phys.pages[&other_pages[0]].section.clone()
+        };
+        assert_eq!(other_section.5, wine);
+        if wine {
+            assert_eq!(other_section.1[0].load(Ordering::Relaxed), 0);
+        }
+        assert_eq!(XMemMapPhysicalPages(other_addr, 1, &other_pages[0]), other_addr);
+        assert_eq!(XMemMapPhysicalPages(other_addr, 1, std::ptr::null()), other_addr);
+        other_guard.free_page(other_pages[0]);
+        assert_eq!(XMemMapPhysicalPages(other_addr, 1, &other_pages[1]), other_addr);
+        assert_eq!(
+            physical().placed(other_pages[1]).map(|s| s.index),
+            Some(usize::from(!wine)),
+        );
+    }
+
+    #[test]
+    fn commit_alias_pool_reused_slice_zeroes_only_committed_subpages() {
+        // SAFETY: creates a plain reserved 64 KiB section.
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_RESERVE,
+                0,
+                PAGE as u32,
+                std::ptr::null(),
+            )
+        };
+        assert!(!handle.is_null(), "CreateFileMappingW failed");
+        let section = Arc::new(Section(
+            handle,
+            vec![std::sync::atomic::AtomicU64::new(0)].into_boxed_slice(),
+            PAGE,
+            Mutex::default(),
+            true,
+            true,
+        ));
+
+        // SAFETY: reserves a single 64 KiB placeholder.
+        let base = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert!(!base.is_null(), "VirtualAlloc2 placeholder failed");
+
+        struct Cleanup(*mut c_void, bool);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if self.1 {
+                    // SAFETY: unmaps our view while preserving the placeholder.
+                    unsafe {
+                        UnmapViewOfFile2(
+                            GetCurrentProcess(),
+                            MEMORY_MAPPED_VIEW_ADDRESS { Value: self.0 },
+                            MEM_PRESERVE_PLACEHOLDER,
+                        );
+                    }
+                }
+                // SAFETY: releases our placeholder reservation.
+                unsafe { VirtualFree(self.0, 0, MEM_RELEASE) };
+            }
+        }
+        let mut cleanup = Cleanup(base, false);
+
+        let idx = section.take(None);
+        assert_eq!(idx, 0);
+        // SAFETY: maps slice 0 over the placeholder.
+        let view = unsafe {
+            MapViewOfFile3(
+                section.0,
+                GetCurrentProcess(),
+                base,
+                0,
+                PAGE,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(view.Value, base);
+        cleanup.1 = true;
+
+        // Commit and dirty only the second 4 KiB subpage; keep the rest uncommitted.
+        let dirty_page = (base as usize + 0x1000) as *const c_void;
+        // SAFETY: commits one 4 KiB subpage inside the mapped view.
+        assert!(!unsafe { VirtualAlloc(dirty_page, 0x1000, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        // SAFETY: `[dirty_page, dirty_page + 0x1000)` was just committed `PAGE_READWRITE`.
+        unsafe {
+            std::slice::from_raw_parts_mut(dirty_page.cast_mut().cast::<u8>(), 0x1000).fill(0xCC);
+        }
+
+        // Unmap, free, and reallocate slice 0 so it becomes stale.
+        // SAFETY: unmaps the mapped view back to a placeholder.
+        assert_ne!(
+            unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) },
+            0
+        );
+        cleanup.1 = false;
+        section.give(idx);
+        let reused = section.take(None);
+        assert_eq!(reused, 0);
+
+        // SAFETY: re-maps slice 0 over the placeholder.
+        let view = unsafe {
+            MapViewOfFile3(
+                section.0,
+                GetCurrentProcess(),
+                base,
+                0,
+                PAGE,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(view.Value, base);
+        cleanup.1 = true;
+
+        let slice = Slice { section, index: reused };
+        assert!(commit(base as usize, PAGE, &slice));
+
+        let query = |at: usize| {
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let got = unsafe {
+                VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
+            };
+            assert_ne!(got, 0);
+            info.State
+        };
+        assert_eq!(query(base as usize), MEM_RESERVE);
+        assert_eq!(query(base as usize + 0x1000), MEM_COMMIT);
+        assert_eq!(query(base as usize + 0x2000), MEM_RESERVE);
+        // SAFETY: `[dirty_page, dirty_page + 0x1000)` is `MEM_COMMIT` `PAGE_READWRITE`.
+        let subpage = unsafe { std::slice::from_raw_parts(dirty_page.cast::<u8>(), 0x1000) };
+        assert!(subpage.iter().all(|&b| b == 0));
+    }
 
     /// A complete walk's total.
     fn walk(reservations: &mut BTreeMap<usize, usize>) -> usize {
@@ -2086,6 +2819,7 @@ mod tests {
     /// at a time, and a page released twice counts once.
     #[test]
     fn title_memory_counts_physical_pages_while_they_are_held() {
+        let _lock = PHYSICAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let before = PHYSICAL_BYTES.load(Ordering::Relaxed);
         let mut count = 3usize;
         let mut pages = [0usize; 3];

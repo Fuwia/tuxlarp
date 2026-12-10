@@ -93,9 +93,9 @@
 //! held and installed under the lock afterwards, what was decided before
 //! decided again there ([`upload_then`]).
 
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -525,6 +525,25 @@ impl Hosted {
     /// not made yet. `None`: the description is no texture's.
     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
         Hosted::make(shape, MIP_HANDLE).map(Arc::new)
+    }
+
+    /// Test-only empty `Hosted` constructor (no D3D12 resource).
+    #[cfg(test)]
+    pub(crate) fn for_test(desc: D3D12_RESOURCE_DESC, title: [u32; 14]) -> Self {
+        Self {
+            desc,
+            title,
+            made: OnceLock::new(),
+            kind: MIP_HANDLE,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            rest: SHADER_READ,
+            #[cfg(feature = "diagnostics")]
+            present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+        }
     }
 
     /// For a loaded handle's texture of `shape` (`crate::mips`): as
@@ -1008,29 +1027,177 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
-fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+struct DrainBatch {
+    items: Vec<Arc<Late>>,
+    work: fn(&Arc<Late>),
+    next: AtomicUsize,
+    remaining: Mutex<usize>,
+    done: Condvar,
+}
+
+impl DrainBatch {
+    fn new(items: Vec<Arc<Late>>, work: fn(&Arc<Late>)) -> Arc<Self> {
+        let len = items.len();
+        Arc::new(Self {
+            items,
+            work,
+            next: AtomicUsize::new(0),
+            remaining: Mutex::new(len),
+            done: Condvar::new(),
+        })
+    }
+
+    fn drain(&self) {
+        struct Finish<'a>(&'a DrainBatch);
+        impl Drop for Finish<'_> {
+            fn drop(&mut self) {
+                let mut left = self.0.remaining.lock().unwrap_or_else(|e| e.into_inner());
+                *left -= 1;
+                if *left == 0 {
+                    self.0.done.notify_all();
+                }
             }
         }
-    });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+        loop {
+            let idx = self.next.fetch_add(1, Relaxed);
+            let Some(item) = self.items.get(idx) else { break };
+            let _finish = Finish(self);
+            (self.work)(item);
+        }
     }
+
+    fn wait(&self) {
+        let mut left = self.remaining.lock().unwrap_or_else(|e| e.into_inner());
+        while *left > 0 {
+            left = self.done.wait(left).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct PoolState {
+    drains: VecDeque<Arc<DrainBatch>>,
+    background: VecDeque<Arc<Late>>,
+}
+
+struct TexturePool {
+    state: Mutex<PoolState>,
+    work: Condvar,
+    workers: AtomicUsize,
+}
+
+fn pool_workers_for(parallelism: usize) -> usize {
+    (parallelism / 4).clamp(2, 4)
+}
+
+fn pool() -> &'static TexturePool {
+    static POOL: OnceLock<TexturePool> = OnceLock::new();
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    let pool = POOL.get_or_init(|| TexturePool {
+        state: Mutex::new(PoolState { drains: VecDeque::new(), background: VecDeque::new() }),
+        work: Condvar::new(),
+        workers: AtomicUsize::new(0),
+    });
+    STARTED.call_once(|| {
+        let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let target = pool_workers_for(parallelism);
+        let mut started = 0usize;
+        for i in 0..target {
+            let spawned = std::thread::Builder::new().name(format!("larp-textures-{i}")).spawn(move || {
+                #[cfg(windows)]
+                // SAFETY: sets below-normal priority on the current texture worker thread.
+                unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                crate::host::frame_thread();
+                let pool = POOL.get().expect("initialized");
+                loop {
+                    enum Next {
+                        Drain(Arc<DrainBatch>),
+                        Background(Arc<Late>),
+                    }
+                    let next = {
+                        let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            while state
+                                .drains
+                                .front()
+                                .is_some_and(|b| b.next.load(Relaxed) >= b.items.len())
+                            {
+                                state.drains.pop_front();
+                            }
+                            if let Some(batch) = state.drains.front().cloned() {
+                                break Next::Drain(batch);
+                            }
+                            if let Some(late) = state.background.pop_front() {
+                                break Next::Background(late);
+                            }
+                            state = pool.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    match next {
+                        Next::Drain(batch) => batch.drain(),
+                        Next::Background(late) => read_late(&late, false),
+                    }
+                }
+            });
+            if spawned.is_ok() {
+                started += 1;
+            }
+        }
+        pool.workers.store(started, std::sync::atomic::Ordering::Release);
+        if started == 0 {
+            tracing::warn!("texture events: no texture threads, the drains read the textures' bytes");
+        }
+    });
+    pool
+}
+
+fn drain_read_late(late: &Arc<Late>) {
+    read_late(late, true);
+}
+
+fn drain_parallel(items: Vec<Arc<Late>>, work: fn(&Arc<Late>)) {
+    let count = items.len();
+    let pool = pool();
+    let workers = pool.workers.load(std::sync::atomic::Ordering::Acquire);
+    let batch = DrainBatch::new(items, work);
+    if workers > 0 {
+        {
+            let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.drains.push_back(batch.clone());
+        }
+        let wake = (count - 1).min(workers);
+        if wake >= workers {
+            pool.work.notify_all();
+        } else {
+            for _ in 0..wake {
+                pool.work.notify_one();
+            }
+        }
+    }
+    batch.drain();
+    batch.wait();
+    if workers > 0 {
+        let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.drains.retain(|b| !Arc::ptr_eq(b, &batch));
+    }
+}
+
+/// Hands `late` to the texture worker pool, started at the first one. Without
+/// workers the drain reads it.
+fn send_late(late: &Arc<Late>) {
+    let pool = pool();
+    if pool.workers.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    {
+        let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.background.push_back(late.clone());
+    }
+    pool.work.notify_one();
 }
 
 struct Queue {
@@ -1146,6 +1313,11 @@ fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
 static EVENT: Mutex<()> = Mutex::new(());
 
 thread_local! {
+    /// Per-thread scratch buffer used by [`with_runs`] to assemble title texture
+    /// bytes before detiling or hashing. Capped at [`MAX_RETAINED_READ`] (2 MiB)
+    /// per thread after each call, so aggregate retained scratch across worker
+    /// threads that call [`with_runs`] (`larp-textures` plus drain/command
+    /// recording threads) is bounded by `2 MiB * worker_count`.
     static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -1163,6 +1335,19 @@ enum Reader {
     Check,
 }
 
+/// Per-thread retained capacity cap for [`READ`] (2 MiB; aggregate retained
+/// TLS scratch across worker threads calling [`with_runs`] is
+/// `MAX_RETAINED_READ * worker_count`).
+const MAX_RETAINED_READ: usize = 2 * 1024 * 1024;
+
+/// Drops oversized per-thread scratch allocations deterministically so
+/// retained capacity never depends on allocator `shrink_to` behavior.
+fn shrink_read_scratch(read: &mut Vec<u8>) {
+    if read.capacity() > MAX_RETAINED_READ {
+        *read = Vec::new();
+    }
+}
+
 /// `f` with `size` bytes from `address` of which only the pieces `runs`
 /// (offset, length) are read from title memory (pages not there read as
 /// zeros; counted by `reader`); the bytes between them are whatever this
@@ -1173,6 +1358,11 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
     READ.with(|read| {
         let mut read = read.borrow_mut();
         if read.len() < size {
+            if size <= MAX_RETAINED_READ && read.capacity() < size {
+                let target = size.next_power_of_two().min(MAX_RETAINED_READ);
+                let extra = target - read.len();
+                read.reserve_exact(extra);
+            }
             read.resize(size, 0);
         }
         let bytes = &mut read[..size];
@@ -1194,12 +1384,9 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
                 crate::host::copy_mapped(piece.as_mut_ptr(), from as *const u8, len, false);
             }
         }
-        const READ_KEEP_MAX: usize = 4 << 20;
-        let out = (f(bytes), missing);
-        if read.capacity() > READ_KEEP_MAX {
-            *read = Vec::new();
-        }
-        out
+        let out = f(bytes);
+        shrink_read_scratch(&mut read);
+        (out, missing)
     })
 }
 
@@ -1324,12 +1511,6 @@ pub(crate) fn drawn_object(resource: crate::object::This) {
 /// copy of the record finds the entry.
 pub(crate) fn placed(view: &View) {
     let View::Placed(false, resource, desc) = view else { return };
-    // (Thousands a second while the title streams: the profile's long
-    // frames are runs of these.)
-    let _zone = larp_tracy::zone!("texture events: a view placed");
-    let _one = EVENT.lock().unwrap_or_else(|e| e.into_inner());
-    #[cfg(feature = "diagnostics")]
-    let began = std::time::Instant::now();
     let address = address(desc);
     // A mip slot's texture object before its first levels: no memory
     // (`tex_mip_slot_texture_create_unplaced` 0x14501F1A0 views GPU
@@ -1344,6 +1525,12 @@ pub(crate) fn placed(view: &View) {
     if crate::mips::is_handle(address) {
         return;
     }
+    // (Thousands a second while the title streams: the profile's long
+    // frames are runs of these.)
+    let _zone = larp_tracy::zone!("texture events: a view placed");
+    let _one = EVENT.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    let began = std::time::Instant::now();
     // A loaded texture of a resource's chunks is at a handle: a view in a
     // resource's chunk is counted (`crate::mips::arena_texture`, must be 0),
     // and served as before.
@@ -2718,6 +2905,9 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             q.bytes = q.bytes.saturating_sub(freed);
             q.unbind.extend(unbind);
         });
+        if let Some(o) = OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            o.forget_range(start, end);
+        }
         gone.len() as u64
     })
 }
@@ -2872,6 +3062,13 @@ impl Open {
 /// write whose remaining open Maps are all older is then the event
 /// although they stay open (counted).
 const KEPT_OPEN: u64 = 2;
+const MAX_VIDEO_SETS: usize = 64;
+
+struct VideoSet {
+    set: Option<u32>,
+    frame: u64,
+    addresses: Vec<u64>,
+}
 
 #[derive(Default)]
 struct Objects {
@@ -2880,11 +3077,51 @@ struct Objects {
     fed: crate::host::FastMap<usize, Fed>,
     /// By resource: Maps not yet closed by an Unmap.
     open: crate::host::FastMap<usize, Open>,
-    /// Each video player's `(set, last_frame)` at its last write-back.
-    last_set: crate::host::FastMap<usize, (u32, u64)>,
+    /// Each video player's set and plane addresses at its last write-back.
+    last_set: crate::host::FastMap<usize, VideoSet>,
     /// With diagnostics: what is known of each title texture, by resource.
     #[cfg(feature = "diagnostics")]
     seen: crate::host::FastMap<usize, Seen>,
+}
+
+impl Objects {
+    /// Drops cached fill tracking and video player sets overlapping `[start, end)`.
+    fn forget_range(&mut self, start: u64, end: u64) {
+        let filled_addrs: Vec<u64> = self.filled.range(start..end).map(|(&a, _)| a).collect();
+        for a in filled_addrs {
+            self.filled.remove(&a);
+        }
+        self.last_set.retain(|_, v| !v.addresses.iter().any(|a| (start..end).contains(a)));
+    }
+
+    /// Updates a video player's tracked set and addresses, capping retained
+    /// players at [`MAX_VIDEO_SETS`] by evicting the oldest frame entry.
+    fn record_video_set(
+        &mut self,
+        player: usize,
+        set: u32,
+        frame: u64,
+        addresses: impl IntoIterator<Item = u64>,
+    ) -> bool {
+        let iter = addresses.into_iter();
+        let (lower, _) = iter.size_hint();
+        let entry = self.last_set.entry(player).or_insert_with(|| VideoSet {
+            set: None,
+            frame,
+            addresses: Vec::with_capacity(lower),
+        });
+        let same = entry.set == Some(set);
+        entry.set = Some(set);
+        entry.frame = frame;
+        entry.addresses.clear();
+        entry.addresses.extend(iter);
+        if self.last_set.len() > MAX_VIDEO_SETS
+            && let Some(oldest) = self.last_set.iter().min_by_key(|(_, v)| v.frame).map(|(&k, _)| k)
+        {
+            self.last_set.remove(&oldest);
+        }
+        same
+    }
 }
 
 static OBJECTS: Mutex<Option<Objects>> = Mutex::new(None);
@@ -3055,7 +3292,7 @@ pub(crate) fn prune_stale(frame: u64) {
     with_objects(|o| {
         if frame > LAST_SET_IDLE_FRAMES {
             o.last_set
-                .retain(|_, (_, last_frame)| frame.saturating_sub(*last_frame) < LAST_SET_IDLE_FRAMES);
+                .retain(|_, v| frame.saturating_sub(v.frame) < LAST_SET_IDLE_FRAMES);
         }
         LAST_SET_COUNT.store(o.last_set.len(), Relaxed);
     });
@@ -3566,7 +3803,11 @@ pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32,
     let began = std::time::Instant::now();
     add(VIDEO_WRITEBACKS, 1);
     let frame = crate::frame::current();
-    if record_last_set(player, set, frame) == Some(set) {
+    if with_objects(|o| {
+        let same = o.record_video_set(player, set, frame, planes.iter().map(|&(_, at)| windows.bound(at) as u64));
+        LAST_SET_COUNT.store(o.last_set.len(), Relaxed);
+        same
+    }) {
         add(VIDEO_SAME_SET, 1);
     }
     for &(plane, at) in planes {
@@ -3614,6 +3855,114 @@ pub(crate) fn serves(resource: crate::object::This) -> bool {
         fed_check(resource);
     }
     true
+}
+
+#[cfg(test)]
+mod scratch_cache_tests {
+    use super::*;
+
+    #[test]
+    fn read_scratch_shrinks_only_above_cap() {
+        let mut small = Vec::with_capacity(64 * 1024);
+        small.resize(64 * 1024, 0);
+        shrink_read_scratch(&mut small);
+        assert_eq!(small.len(), 64 * 1024);
+        assert!(small.capacity() <= MAX_RETAINED_READ);
+
+        let mut at_cap = Vec::with_capacity(MAX_RETAINED_READ);
+        at_cap.resize(64 * 1024, 0);
+        shrink_read_scratch(&mut at_cap);
+        assert_eq!(at_cap.len(), 64 * 1024);
+        assert_eq!(at_cap.capacity(), MAX_RETAINED_READ);
+
+        let mut big = Vec::with_capacity(MAX_RETAINED_READ + 4096);
+        big.resize(MAX_RETAINED_READ + 1, 0);
+        shrink_read_scratch(&mut big);
+        assert!(big.is_empty());
+        assert_eq!(big.capacity(), 0);
+        assert!(big.capacity() <= MAX_RETAINED_READ);
+    }
+
+    #[test]
+    fn read_scratch_reuses_within_cap_and_shrinks_after_spike() {
+        READ.with(|r| *r.borrow_mut() = Vec::new());
+
+        let (ptr_512k, _) = with_runs(0, 512 * 1024, &[], Reader::Thread, |bytes| {
+            assert_eq!(bytes.len(), 512 * 1024);
+            bytes.as_ptr()
+        });
+        let cap_512k = READ.with(|r| r.borrow().capacity());
+        assert!(cap_512k >= 512 * 1024 && cap_512k <= MAX_RETAINED_READ);
+
+        for size in [64 * 1024, 256 * 1024, 512 * 1024] {
+            let (ptr, _) = with_runs(0, size, &[], Reader::Thread, |bytes| {
+                assert_eq!(bytes.len(), size);
+                bytes.as_ptr()
+            });
+            assert_eq!(ptr, ptr_512k);
+            assert_eq!(READ.with(|r| r.borrow().capacity()), cap_512k);
+        }
+
+        let (ptr_at_cap, _) = with_runs(0, MAX_RETAINED_READ, &[], Reader::Thread, |bytes| {
+            assert_eq!(bytes.len(), MAX_RETAINED_READ);
+            bytes.as_ptr()
+        });
+        let cap_at_cap = READ.with(|r| r.borrow().capacity());
+        assert_eq!(cap_at_cap, MAX_RETAINED_READ);
+
+        for size in [64 * 1024, 1024 * 1024, MAX_RETAINED_READ] {
+            let (ptr, _) = with_runs(0, size, &[], Reader::Thread, |bytes| {
+                assert_eq!(bytes.len(), size);
+                bytes.as_ptr()
+            });
+            assert_eq!(ptr, ptr_at_cap);
+            assert_eq!(READ.with(|r| r.borrow().capacity()), MAX_RETAINED_READ);
+        }
+
+        let spike = MAX_RETAINED_READ + 512 * 1024;
+        with_runs(0, spike, &[], Reader::Thread, |bytes| {
+            assert_eq!(bytes.len(), spike);
+        });
+        READ.with(|r| {
+            let r = r.borrow();
+            assert!(r.is_empty());
+            assert_eq!(r.capacity(), 0);
+            assert!(r.capacity() <= MAX_RETAINED_READ);
+        });
+
+        let (ptr_after_spike, _) = with_runs(0, 512 * 1024, &[], Reader::Thread, |bytes| {
+            assert_eq!(bytes.len(), 512 * 1024);
+            bytes.as_ptr()
+        });
+        let cap_after_spike = READ.with(|r| r.borrow().capacity());
+        assert!(cap_after_spike <= MAX_RETAINED_READ);
+        let (ptr_reused, _) = with_runs(0, 256 * 1024, &[], Reader::Thread, |bytes| {
+            assert_eq!(bytes.len(), 256 * 1024);
+            bytes.as_ptr()
+        });
+        assert_eq!(ptr_reused, ptr_after_spike);
+        assert_eq!(READ.with(|r| r.borrow().capacity()), cap_after_spike);
+
+        READ.with(|r| *r.borrow_mut() = Vec::new());
+    }
+
+    #[test]
+    fn objects_video_sets_are_capped_and_pruned_on_range_release() {
+        let mut objects = Objects::default();
+        for p in 0..=MAX_VIDEO_SETS {
+            assert!(!objects.record_video_set(p, 1, p as u64, [0x1000 + p as u64 * 0x100]));
+        }
+        assert_eq!(objects.last_set.len(), MAX_VIDEO_SETS);
+        assert!(!objects.last_set.contains_key(&0));
+        assert!(objects.record_video_set(1, 1, 100, [0x1100]));
+
+        objects.filled.insert(0x1100, Filled::default());
+        objects.filled.insert(0x9000, Filled::default());
+        objects.forget_range(0x1100, 0x1200);
+        assert!(!objects.filled.contains_key(&0x1100));
+        assert!(objects.filled.contains_key(&0x9000));
+        assert!(!objects.last_set.contains_key(&1));
+    }
 }
 
 /// Fed textures found changed after their event at a use, since the start:
@@ -3803,8 +4152,10 @@ pub(crate) fn take() -> Option<Drained> {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
         });
-        for late in &unread {
-            read_late(late, true);
+        match unread.len() {
+            0 => {}
+            1 => read_late(&unread[0], true),
+            _ => drain_parallel(unread, drain_read_late),
         }
         let taken = with_queue(|q| {
             if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
@@ -5093,9 +5444,11 @@ mod read_scratch_tests {
     }
 }
 
+#[cfg(test)]
 fn record_last_set(player: usize, set: u32, frame: u64) -> Option<u32> {
     with_objects(|o| {
-        let prev = o.last_set.insert(player, (set, frame)).map(|(prev_set, _)| prev_set);
+        let prev = o.last_set.get(&player).and_then(|v| v.set);
+        let _ = o.record_video_set(player, set, frame, std::iter::empty());
         LAST_SET_COUNT.store(o.last_set.len(), Relaxed);
         prev
     })
@@ -5139,7 +5492,7 @@ mod tests {
         prune_stale(100 + LAST_SET_IDLE_FRAMES);
         with_objects(|o| {
             assert!(!o.last_set.contains_key(&old_player));
-            assert_eq!(o.last_set.get(&active_player), Some(&(2, 2000)));
+            assert_eq!(o.last_set.get(&active_player).map(|v| (v.set, v.frame)), Some((Some(2), 2000)));
             o.last_set.remove(&active_player);
             LAST_SET_COUNT.store(o.last_set.len(), Relaxed);
         });
@@ -5254,5 +5607,222 @@ mod tests {
         assert!(!freed_held(h_lingered, Some(&some_view), false));
         assert!(!freed().contains_key(&h_lingered));
         assert_eq!(FREED_COUNT.load(std::sync::atomic::Ordering::Acquire), count_before);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod burst_bench_support {
+    use super::*;
+
+    thread_local! {
+        static BASE_READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn bench_with_runs<R>(
+        src: &[u8],
+        bounded: bool,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> R {
+        if bounded {
+            return with_runs(
+                src.as_ptr() as u64,
+                src.len(),
+                &[(0, src.len() as u64)],
+                Reader::Thread,
+                f,
+            )
+            .0;
+        }
+        BASE_READ.with(|read| {
+            let mut read = read.borrow_mut();
+            let size = src.len();
+            if read.len() < size {
+                read.resize(size, 0);
+            }
+            let bytes = &mut read[..size];
+            let _ = crate::host::read_title(src.as_ptr(), bytes);
+            f(bytes)
+        })
+    }
+
+    pub(crate) fn bench_read_cap(bounded: bool) -> usize {
+        if bounded {
+            READ.with(|r| r.borrow().capacity())
+        } else {
+            BASE_READ.with(|r| r.borrow().capacity())
+        }
+    }
+
+    pub(crate) struct BenchObjects(BenchObjectsInner);
+
+    enum BenchObjectsInner {
+        Bounded(Objects),
+        Unbounded {
+            filled: BTreeMap<u64, Filled>,
+            last_set: crate::host::FastMap<usize, u32>,
+        },
+    }
+
+    impl BenchObjects {
+        pub(crate) fn new(bounded: bool) -> Self {
+            Self(if bounded {
+                BenchObjectsInner::Bounded(Objects::default())
+            } else {
+                BenchObjectsInner::Unbounded {
+                    filled: BTreeMap::new(),
+                    last_set: crate::host::FastMap::default(),
+                }
+            })
+        }
+
+        pub(crate) fn populate_and_release(&mut self, total: usize, release_count: usize) {
+            const BASE_ADDR: u64 = 0x1_0000_0000;
+            const STRIDE: u64 = 0x10_000;
+            for p in 0..total {
+                let addr = BASE_ADDR + (p as u64) * STRIDE;
+                let filled = Filled {
+                    runs: vec![(0, 4096); 64],
+                    size: 4096,
+                    frame: p as u64,
+                    ..Default::default()
+                };
+                match &mut self.0 {
+                    BenchObjectsInner::Bounded(o) => {
+                        o.filled.insert(addr, filled);
+                        let _ = o.record_video_set(
+                            p,
+                            (p & 3) as u32,
+                            p as u64,
+                            [addr, addr + 0x1000],
+                        );
+                    }
+                    BenchObjectsInner::Unbounded { filled: f, last_set } => {
+                        f.insert(addr, filled);
+                        let _ = last_set.insert(p, (p & 3) as u32);
+                    }
+                }
+            }
+            if let BenchObjectsInner::Bounded(o) = &mut self.0 {
+                let end = BASE_ADDR + (release_count as u64) * STRIDE;
+                o.forget_range(BASE_ADDR, end);
+            }
+        }
+
+        pub(crate) fn counts(&self) -> (usize, usize) {
+            match &self.0 {
+                BenchObjectsInner::Bounded(o) => (o.filled.len(), o.last_set.len()),
+                BenchObjectsInner::Unbounded { filled, last_set } => {
+                    (filled.len(), last_set.len())
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod streaming_pool_tests {
+    use super::*;
+
+    fn test_shape() -> Arc<Shape> {
+        let mut desc = [0u32; 14];
+        desc[0] = 3; // Texture2D
+        desc[4] = 4; // width
+        desc[6] = 4; // height
+        desc[7] = 1 | (1 << 16); // slices = 1, mips = 1
+        desc[8] = 87; // B8G8R8A8_UNORM
+        desc[9] = 1; // sample_count
+        shape(&desc, 0, false).expect("2D shape")
+    }
+
+    fn test_hosted(shape: &Shape) -> Arc<Hosted> {
+        let desc = crate::resource::placed_host_desc(&shape.desc).expect("host desc");
+        Arc::new(Hosted {
+            desc,
+            title: shape.desc,
+            made: OnceLock::new(),
+            kind: NEW,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            rest: SHADER_READ,
+            #[cfg(feature = "diagnostics")]
+            present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+        })
+    }
+
+    #[test]
+    fn pool_workers_respects_cpu_budget_and_bounds() {
+        assert_eq!(pool_workers_for(1), 2);
+        assert_eq!(pool_workers_for(4), 2);
+        assert_eq!(pool_workers_for(8), 2);
+        assert_eq!(pool_workers_for(12), 3);
+        assert_eq!(pool_workers_for(16), 4);
+        assert_eq!(pool_workers_for(32), 4);
+    }
+
+    #[test]
+    fn placed_skips_event_lock_for_null_and_mip_handles() {
+        // Hold `EVENT` on this thread while calling `placed` with address 0 and a mip handle:
+        // neither may try to acquire `EVENT` (which would self-deadlock).
+        let _held = EVENT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut resource = [0u32; 14];
+        resource[0] = 3;
+        let zero_desc = [0u32; 16];
+        placed(&View::Placed(false, resource, zero_desc));
+
+        let handle = crate::mips::HANDLE | 0x1234;
+        let mut handle_desc = [0u32; 16];
+        handle_desc[10] = handle as u32;
+        handle_desc[11] = (handle >> 32) as u32;
+        placed(&View::Placed(false, resource, handle_desc));
+    }
+
+    #[test]
+    fn drain_parallel_and_take_preserve_upload_order() {
+        let shape = test_shape();
+        let items: Vec<Arc<Late>> = (0..12)
+            .map(|i| {
+                let hosted = test_hosted(&shape);
+                Late::new(hosted, shape.clone(), 0x1_0000_0000 + i * 0x1000)
+            })
+            .collect();
+
+        // Verify `drain_parallel` processes all items across the pool and caller.
+        static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        fn record_item(late: &Arc<Late>) {
+            SEEN.lock().unwrap().push(late.address);
+        }
+        SEEN.lock().unwrap().clear();
+        drain_parallel(items.clone(), record_item);
+        let mut seen = SEEN.lock().unwrap().clone();
+        seen.sort_unstable();
+        let expected: Vec<u64> = items.iter().map(|l| l.address).collect();
+        assert_eq!(seen, expected);
+
+        // Verify `take()` drains `unread.len() > 1` and returns `Drained.uploads`
+        // in the exact queued submission order.
+        let mut expected_ptrs = Vec::new();
+        {
+            let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            let queue = q.get_or_insert_with(Queue::default);
+            queue.uploads.clear();
+            queue.mirrors.clear();
+            queue.unbind.clear();
+            queue.bytes = 0;
+            for item in &items {
+                item.hosted.queued.fetch_add(1, Relaxed);
+                expected_ptrs.push(Arc::as_ptr(&item.hosted) as usize);
+                queue.uploads.push(Pending { late: item.clone(), frame: 1 });
+            }
+        }
+        let drained = take().expect("drained uploads");
+        let got_ptrs: Vec<usize> = drained
+            .uploads
+            .iter()
+            .map(|u| Arc::as_ptr(&u.hosted) as usize)
+            .collect();
+        assert_eq!(got_ptrs, expected_ptrs);
     }
 }

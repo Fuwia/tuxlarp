@@ -88,8 +88,8 @@ unsafe impl Sync for Pending {}
 
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>) -> Pending {
-        let described = graphics.as_deref().map(GraphicsState::describe);
-        Self::new_described(shaders, graphics, described.as_deref().unwrap_or(""))
+        let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
+        Self::with_key(shaders, graphics, key)
     }
 
     pub(crate) fn new_described(
@@ -98,6 +98,14 @@ impl Pending {
         described: &str,
     ) -> Pending {
         let key = key_of_described(shaders.iter().map(|s| (s.stage, s.hash.as_str())), described);
+        Self::with_key(shaders, graphics, key)
+    }
+
+    fn with_key(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Arc<GraphicsState>>,
+        key: PipelineKey,
+    ) -> Pending {
         Pending {
             shaders,
             graphics,
@@ -386,7 +394,7 @@ pub(crate) fn key_of<'a>(
     graphics: Option<&GraphicsState>,
 ) -> PipelineKey {
     let described = graphics.map(GraphicsState::describe);
-    key_of_described(shaders, described.as_deref().unwrap_or(""))
+    key_of_described(shaders, described.unwrap_or(""))
 }
 
 /// A draw or dispatch with `p` was dropped while it was being made
