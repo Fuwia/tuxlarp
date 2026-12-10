@@ -2193,12 +2193,12 @@ class TuxlarpWindow(Adw.ApplicationWindow):
 
         if self.sw_ram.get_active():
             env["LARP_KEEP_DRAWN_PIPELINES"] = "1"
-            env["LARP_EVEN_PACING"] = "1"
+            env["LARP_EVEN_PACING"] = "0"
             env["LARP_DSTORAGE_WORKERS"] = "4"
             env["LARP_DSTORAGE_STAGING_MB"] = "32"
             env["LARP_HOST_RAM_FLOOR_MB"] = "1536"
             env["LARP_TITLE_MEMORY"] = "title"
-            env["LARP_SUBRENDER_WORKERS"] = "4"
+            env["LARP_SUBRENDER_WORKERS"] = "5"
             env["LARP_OPT_HEAP_SCATTER"] = "1"
             env["LARP_DESCRIPTOR_STRIPES"] = "1"
             env["LARP_COPY_MEMO"] = "1"
