@@ -1988,6 +1988,10 @@ impl HostHeap {
         }
     }
 
+    pub(crate) fn step(&self) -> u32 {
+        self.step
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// again, changed or not (`super::remake`), as `by` makes it: as
     /// [`HostHeap::mirror_by`], with the record taken for changed
@@ -3528,6 +3532,7 @@ fn buffer_uav(
     len: u64,
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    track_shows: bool,
 ) -> Option<(Kept, u32)> {
     use buffer_null as w;
     let Some(shadow) = (if copy_memo() {
@@ -3632,7 +3637,9 @@ fn buffer_uav(
         host.device
             .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
     };
-    crate::shows::wrote(at, Some(&shadow.buffer), "as an unordered buffer view");
+    if track_shows {
+        crate::shows::wrote(at, Some(&shadow.buffer), "as an unordered buffer view");
+    }
     #[cfg(feature = "diagnostics")]
     made_how(
         true,
@@ -3923,6 +3930,20 @@ fn sampler_in_views(view: &View, place: &'static str) -> bool {
 /// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
 /// or `None` if it cannot.
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
+    make_with(view, at, true)
+}
+
+/// Builds a non-shader-visible unordered access view at `cpu_at` for
+/// `ClearUnorderedAccessView*` without registering `cpu_at` in `crate::shows`,
+/// returning the resolved host resource when `view` is a valid UAV.
+pub(crate) fn make_uav(view: &View, cpu_at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    if !matches!(view, View::Unordered(..) | View::Placed(true, ..)) || crate::texevents::takes(view) {
+        return None;
+    }
+    make_with(view, cpu_at, false).and_then(|(kept, _)| kept)
+}
+
+fn make_with(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, track_shows: bool) -> Option<(Kept, u32)> {
     let host = host()?;
     let device = &host.device;
     match view {
@@ -4005,7 +4026,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at)
+                        buffer_uav(data as u64, len, uav_desc(desc), at, track_shows)
                     }
                     _ => None,
                 };
@@ -4058,7 +4079,9 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                     at,
                 )
             };
-            crate::shows::wrote(at, Some(texture), "as an unordered view of an object");
+            if track_shows {
+                crate::shows::wrote(at, Some(texture), "as an unordered view of an object");
+            }
             Some((Some(texture.clone()), 0))
         }
         View::Sampler(words) => {
@@ -4083,7 +4106,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 return make_event(view, at).map(|(kept, _)| (kept, 0));
             }
             if let Some(view) = placed_texture_with(view, true) {
-                let made = make(&view, at);
+                let made = make_with(&view, at, track_shows);
                 #[cfg(feature = "diagnostics")]
                 if made.is_none()
                     && let View::Shader(r, _) = view
@@ -4102,10 +4125,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 crate::nullviews::made(crate::nullviews::OLD_NO_RESOURCE);
             }
             if resource[0] != BUFFER {
-                // shortcut: unordered access to a texture the title placed
-                // itself is not mirrored; give it a resource as shader
-                // views of such textures get when a dispatch writes one.
-                once!(dimension = resource[0], "unordered texture view: of a texture the title placed, not mirrored, not made");
+                once!(dimension = resource[0], "unordered texture view: of a texture the title placed, not resolved, not made");
                 return None;
             }
             // The resource description's width, after the alignment, cut
@@ -4113,7 +4133,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             let (address, len) = buffer_extent(view)?;
             let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
             if *unordered {
-                buffer_uav(address, len, uav_desc(words), at)
+                buffer_uav(address, len, uav_desc(words), at, track_shows)
             } else {
                 buffer_srv(address, len, srv_desc(words), at)
             }
@@ -4174,10 +4194,77 @@ fn make_event_found(
     Some((Some(texture.clone()), hosted))
 }
 
-/// A shader view of a texture the title placed in memory itself, as a view
-/// of the resource made for that memory (on first use); one in another
-/// format, of the memory of a texture the host writes, that the pair table
-/// casts (`crate::formatviews`), as a view of that texture.
+/// Builds the 10-dword `D3D12_UNORDERED_ACCESS_VIEW_DESC` words for a placed
+/// 1D, 2D, or 3D texture UAV, inheriting format/dimension from `resource` when
+/// omitted in `desc` and rejecting buffers or mismatched dimensions.
+pub(crate) fn placed_uav_desc_words(resource: &[u32; 14], desc: &[u32; 16]) -> Option<[u32; 10]> {
+    const BUFFER: u32 = 1;
+    if resource[0] == BUFFER {
+        return None;
+    }
+    let mut words: [u32; 10] = desc[..10].try_into().ok()?;
+    if words[0] == 0 {
+        words[0] = resource[8];
+    }
+    let depth_or_array = (resource[7] & 0xffff).max(1);
+    let set_1d_or_2d = |words: &mut [u32; 10], single: u32, array: u32| -> bool {
+        if words[1] == 0 {
+            if depth_or_array > 1 {
+                words[1] = array;
+                words[3] = 0;
+                words[4] = depth_or_array;
+            } else {
+                words[1] = single;
+            }
+            true
+        } else {
+            words[1] == single || words[1] == array
+        }
+    };
+    match resource[0] {
+        2 if set_1d_or_2d(
+            &mut words,
+            D3D12_UAV_DIMENSION_TEXTURE1D.0 as u32,
+            D3D12_UAV_DIMENSION_TEXTURE1DARRAY.0 as u32,
+        ) => {}
+        3 if set_1d_or_2d(
+            &mut words,
+            D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32,
+            D3D12_UAV_DIMENSION_TEXTURE2DARRAY.0 as u32,
+        ) => {}
+        4 => {
+            let mip_depth = (depth_or_array >> words[2].min(31)).max(1);
+            if words[1] == 0 {
+                words[1] = D3D12_UAV_DIMENSION_TEXTURE3D.0 as u32;
+            } else if words[1] != D3D12_UAV_DIMENSION_TEXTURE3D.0 as u32 {
+                return None;
+            }
+            let first_w = words[3];
+            if first_w >= mip_depth {
+                return None;
+            }
+            let remaining = mip_depth - first_w;
+            if words[4] == 0 || words[4] == u32::MAX {
+                words[4] = remaining;
+            } else if words[4] > remaining {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some(words)
+}
+
+/// Constructs a host `D3D12_UNORDERED_ACCESS_VIEW_DESC` for a placed texture UAV.
+#[cfg(test)]
+pub(crate) fn placed_uav_desc(resource: &[u32; 14], desc: &[u32; 16]) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
+    placed_uav_desc_words(resource, desc).map(|w| uav_desc(&w))
+}
+
+/// A shader or unordered view of a texture the title placed in memory itself,
+/// as a view of the resource made for that memory (on first use) or of a
+/// matching texture the host writes there; for shader views in another format,
+/// one that the pair table casts (`crate::formatviews`).
 pub(crate) fn placed_texture(view: &View) -> Option<View> {
     placed_texture_with(view, false)
 }
@@ -4186,7 +4273,7 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
 fn placed_texture_with(view: &View, making: bool) -> Option<View> {
     const BUFFER: u32 = 1;
     use crate::formatviews::{N, add};
-    let View::Placed(false, resource, desc) = view else {
+    let View::Placed(is_uav, resource, desc) = view else {
         return None;
     };
     // The registry's views lie where no texture the host writes does
@@ -4195,6 +4282,11 @@ fn placed_texture_with(view: &View, making: bool) -> Option<View> {
         return None;
     }
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    if *is_uav {
+        let words = placed_uav_desc_words(resource, desc)?;
+        let texture = crate::resource::uav_texture_at(address, resource)?;
+        return Some(View::Unordered(texture as usize, 0, Some(words)));
+    }
     let words: Option<[u32; 10]> = desc[..10].try_into().ok();
     // The view's format, or the description's if it names none.
     let format = if desc[0] != 0 { desc[0] } else { resource[8] };
@@ -5930,5 +6022,389 @@ mod tests {
         assert!(live.load(Ordering::Relaxed) > 0);
         drop(kept);
         assert_eq!(live.load(Ordering::Relaxed), 0, "Drop must release all remaining slot values");
+    }
+
+    const MOCK_HEAP_VTBL_SLOTS: usize = size_of::<ID3D12DescriptorHeap_Vtbl>() / size_of::<*const ()>();
+
+    #[repr(C)]
+    struct MockDescriptorHeap {
+        vtbl: *const [*const (); MOCK_HEAP_VTBL_SLOTS],
+        refs: std::sync::atomic::AtomicU32,
+    }
+
+    #[repr(C)]
+    struct SyncHeapVtbl([*const (); MOCK_HEAP_VTBL_SLOTS]);
+    unsafe impl Sync for SyncHeapVtbl {}
+
+    unsafe extern "system" fn mock_heap_qi(
+        _this: *mut std::ffi::c_void,
+        _riid: *const windows::core::GUID,
+        _out: *mut *mut std::ffi::c_void,
+    ) -> windows::core::HRESULT {
+        windows::core::HRESULT(-2147467262i32) // E_NOINTERFACE
+    }
+
+    unsafe extern "system" fn mock_heap_add_ref(this: *mut std::ffi::c_void) -> u32 {
+        let obj = unsafe { &*this.cast::<MockDescriptorHeap>() };
+        obj.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
+    unsafe extern "system" fn mock_heap_release(this: *mut std::ffi::c_void) -> u32 {
+        let obj = unsafe { &*this.cast::<MockDescriptorHeap>() };
+        let prev = obj.refs.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if prev == 1 {
+            drop(unsafe { Box::from_raw(this.cast::<MockDescriptorHeap>()) });
+        }
+        prev - 1
+    }
+
+    unsafe extern "system" fn mock_heap_unexpected(_this: *mut std::ffi::c_void) -> usize {
+        panic!("unexpected ID3D12DescriptorHeap vtable call in HostHeap unit test");
+    }
+
+    const fn build_mock_heap_vtbl() -> [*const (); MOCK_HEAP_VTBL_SLOTS] {
+        let mut t = [mock_heap_unexpected as *const (); MOCK_HEAP_VTBL_SLOTS];
+        t[0] = mock_heap_qi as *const ();
+        t[1] = mock_heap_add_ref as *const ();
+        t[2] = mock_heap_release as *const ();
+        t
+    }
+
+    static MOCK_HEAP_VTBL: SyncHeapVtbl = SyncHeapVtbl(build_mock_heap_vtbl());
+
+    fn mock_host_heap(count: u32) -> HostHeap {
+        use windows::core::Interface;
+        let raw = Box::into_raw(Box::new(MockDescriptorHeap {
+            vtbl: &raw const MOCK_HEAP_VTBL.0,
+            refs: std::sync::atomic::AtomicU32::new(1),
+        }));
+        let heap = unsafe { ID3D12DescriptorHeap::from_raw(raw.cast()) };
+        let dynamic = 4u32;
+        let dynamic_base = count + 1;
+        let slots_end = dynamic_base + dynamic;
+        let stripes = Stripes::new(count as usize, 0);
+        HostHeap {
+            heap,
+            cpu: 0x1000,
+            gpu: 0x2000,
+            step: 32,
+            count,
+            dynamic,
+            dynamic_base,
+            sampler: false,
+            heap_view: Default::default(),
+            made_locks: (0..stripes.len())
+                .map(|_| MadeStripe(Mutex::new(std::collections::HashMap::new())))
+                .collect(),
+            stripes,
+            made: (0..count as usize)
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            deferred_ended: Mutex::new(Vec::new()),
+            null_kind: (0..count as usize)
+                .map(|_| std::sync::atomic::AtomicU8::new(NULL_KIND_DEFAULT_SRV))
+                .collect(),
+            kept: KeptSlots::new(slots_end as usize),
+            next: Mutex::new((0, vec![true, false, false, false])),
+            free: std::sync::atomic::AtomicU32::new(dynamic - 1),
+            too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
+            strides: None,
+            strides_held: Box::new([]),
+            shifts: None,
+            buffers: Mutex::default(),
+            is_buffer: (0..(count as usize).div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            changed: Mutex::default(),
+            #[cfg(feature = "diagnostics")]
+            null_why: (0..slots_end).map(|_| std::sync::atomic::AtomicU8::new(0)).collect(),
+        }
+    }
+
+    fn placed_buffer_view(address: u64) -> View {
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        let mut desc = [0u32; 16];
+        desc[0] = 39; // DXGI_FORMAT_R32_TYPELESS
+        desc[1] = 1; // D3D12_SRV_DIMENSION_BUFFER
+        desc[4] = 64; // NumElements
+        desc[8] = 1; // D3D12_BUFFER_SRV_FLAG_RAW
+        desc[10] = address as u32;
+        desc[11] = (address >> 32) as u32;
+        View::Placed(false, resource, desc)
+    }
+
+    #[test]
+    fn mirror_for_heap_pass_does_not_re_enqueue_buffer_slots_while_mirror_does() {
+        #[repr(align(32))]
+        struct Slot([u32; 8]);
+
+        let host = mock_host_heap(16);
+        let mut slot_a = Slot([0; 8]);
+        let mut slot_b = Slot([0; 8]);
+        let handle_a = (&raw mut slot_a.0) as u64;
+        let handle_b = (&raw mut slot_b.0) as u64;
+        assert!(super::super::write_record(handle_a, placed_buffer_view(0x1000_0000)));
+        assert!(super::super::write_record(handle_b, placed_buffer_view(0x2000_0000)));
+
+        // Title writes slot 2 (`By::Write`): leaves `made == 0` and enqueues in `changed`.
+        assert!(host.mirror(2, handle_a, false).is_some());
+        assert_eq!(host.made[2].load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(host.buffer_changes(), vec![2]);
+
+        // Heap-buffer pass mirrors slot 2 without re-enqueueing it into `changed`.
+        assert!(host.mirror_for_heap_pass(2, handle_a).is_some());
+        assert_ne!(host.made[2].load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(host.buffer_changes().is_empty(), "heap-pass mirror must not re-enqueue slot");
+        assert_eq!(host.buffer_slots(), vec![2]);
+
+        // Draw-time `mirror(..., true)` on slot 3 still marks `changed`.
+        assert!(host.mirror(3, handle_b, true).is_some());
+        assert_ne!(host.made[3].load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(host.buffer_changes(), vec![3]);
+
+        // Clearing slot 2 and freeing it: `mirror_for_heap_pass` removes it from `buffers`
+        // without re-inserting slot 2 back into `changed`.
+        unsafe { (handle_a as *mut u32).write_volatile(0) };
+        host.buffer_slot_freed(2);
+        assert_eq!(host.buffer_changes(), vec![2]);
+        assert!(host.mirror_for_heap_pass(2, handle_a).is_none());
+        assert!(host.buffer_changes().is_empty(), "cleared slot must not re-enqueue");
+        assert_eq!(host.buffer_slots(), vec![3]);
+    }
+
+    #[test]
+    fn buffer_slot_freed_skips_buffers_lock_for_non_buffer_slots() {
+        #[repr(align(32))]
+        struct Slot([u32; 8]);
+
+        let host = mock_host_heap(128);
+        let mut slot_tex = Slot([0; 8]);
+        let mut slot_buf = Slot([0; 8]);
+        let handle_tex = (&raw mut slot_tex.0) as u64;
+        let handle_buf = (&raw mut slot_buf.0) as u64;
+
+        let tex_view = View::Shader(0, Some([28, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(super::super::write_record(handle_tex, tex_view));
+        assert!(super::super::write_record(handle_buf, placed_buffer_view(0x3000_0000)));
+
+        assert!(host.mirror(5, handle_tex, true).is_some());
+        assert!(host.mirror(70, handle_buf, true).is_some());
+        assert_eq!(host.buffer_changes(), vec![70]);
+
+        // Hold `buffers` lock on this thread: freeing non-buffer slot 5 or out-of-range
+        // slot 999 must take the atomic `is_buffer` fast-path and return without locking.
+        {
+            let _guard = host.buffers.lock().unwrap();
+            host.buffer_slot_freed(5);
+            host.buffer_slot_freed(999);
+        }
+        assert!(host.buffer_changes().is_empty());
+
+        // Slot 70 IS a buffer in word 1 of `is_buffer`, so freeing it enqueues 70.
+        host.buffer_slot_freed(70);
+        assert_eq!(host.buffer_changes(), vec![70]);
+
+        // After clearing slot 70 via `mirror_for_heap_pass`, `is_buffer` bit clears and
+        // `buffer_slot_freed(70)` skips `buffers.lock()` again.
+        unsafe { (handle_buf as *mut u32).write_volatile(0) };
+        assert!(host.mirror_for_heap_pass(70, handle_buf).is_none());
+        assert!(host.buffer_changes().is_empty());
+        {
+            let _guard = host.buffers.lock().unwrap();
+            host.buffer_slot_freed(70);
+        }
+        assert!(host.buffer_changes().is_empty());
+    }
+
+    #[test]
+    fn sampler_record_in_view_heap_clears_buffer_without_re_enqueue_in_heap_pass() {
+        #[repr(align(32))]
+        struct Slot([u32; 8]);
+
+        let host = mock_host_heap(16);
+        let mut slot = Slot([0; 8]);
+        let handle = (&raw mut slot.0) as u64;
+
+        // Slot 4 initially holds a buffer view.
+        assert!(super::super::write_record(handle, placed_buffer_view(0x4000_0000)));
+        assert!(host.mirror(4, handle, true).is_some());
+        assert_eq!(host.buffer_changes(), vec![4]);
+        assert_eq!(host.buffer_slots(), vec![4]);
+
+        // Overwrite slot 4 with a sampler record and run `mirror_for_heap_pass`:
+        // clears slot 4 from `buffers` without re-enqueueing `changed`, and
+        // preserves `make_from` 4-arg contract for #3196's sampler guard.
+        assert!(super::super::write_record(handle, View::Sampler([0; 13])));
+        let read = host.mirror_for_heap_pass(4, handle);
+        assert!(matches!(read, Some(View::Sampler(_))), "{read:?}");
+        assert!(host.buffer_changes().is_empty());
+        assert!(host.buffer_slots().is_empty());
+
+        assert!(super::super::write_record(handle, View::ConsoleSampler([0; 27])));
+        let read_console = host.make_from(5, handle, By::Draw, false);
+        assert!(matches!(read_console, Some(View::ConsoleSampler(_))), "{read_console:?}");
+        assert!(host.buffer_slots().is_empty());
+    }
+
+    #[test]
+    fn placed_texture_uav_builds_valid_2d_and_3d_uav_descs_and_resolves_resources() {
+        let addr2d = 0x0000_6A00_1000_0000u64;
+        let mut res2d = [0u32; 14];
+        res2d[0] = 3; // TEXTURE2D
+        res2d[4] = 64; // width
+        res2d[6] = 64; // height
+        res2d[7] = (2 << 16) | 4; // 2 mips, 4 slices
+        res2d[8] = 28; // R8G8B8A8_UNORM
+        res2d[9] = 1;
+        let mut desc2d = [0u32; 16];
+        desc2d[0] = 0; // inherit format from resource
+        desc2d[1] = D3D12_UAV_DIMENSION_TEXTURE2DARRAY.0 as u32;
+        desc2d[2] = 1; // MipSlice
+        desc2d[3] = 1; // FirstArraySlice
+        desc2d[4] = 2; // ArraySize
+        desc2d[5] = 0; // PlaneSlice
+        desc2d[10] = addr2d as u32;
+        desc2d[11] = (addr2d >> 32) as u32;
+
+        let uav2d = placed_uav_desc(&res2d, &desc2d).expect("valid 2D array placed UAV desc");
+        assert_eq!(uav2d.Format, DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(uav2d.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE2DARRAY);
+        // SAFETY: Texture2DArray union member matches ViewDimension.
+        let t2d = unsafe { uav2d.Anonymous.Texture2DArray };
+        assert_eq!((t2d.MipSlice, t2d.FirstArraySlice, t2d.ArraySize, t2d.PlaneSlice), (1, 1, 2, 0));
+
+        // Infer 2D UAV dimension when ViewDimension == 0.
+        let mut res2d_single = res2d;
+        res2d_single[7] = (1 << 16) | 1;
+        let mut desc2d_inferred = desc2d;
+        desc2d_inferred[1] = 0;
+        let inferred2d = placed_uav_desc(&res2d_single, &desc2d_inferred).expect("inferred 2D UAV desc");
+        assert_eq!(inferred2d.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE2D);
+
+        let view2d = View::Placed(true, res2d, desc2d);
+        let resolved2d = placed_texture(&view2d).expect("placed 2D texture UAV must resolve");
+        match resolved2d {
+            View::Unordered(tex, 0, Some(words)) => {
+                assert_ne!(tex, 0);
+                assert!(crate::resource::is_resource(tex as crate::object::This));
+                assert!(crate::resource::made_for_views(tex as crate::object::This));
+                assert_eq!(crate::resource::object_at(addr2d), None);
+                assert_eq!(uav_desc(&words).ViewDimension, D3D12_UAV_DIMENSION_TEXTURE2DARRAY);
+            }
+            other => panic!("expected View::Unordered for placed 2D UAV, got {other:?}"),
+        }
+
+        // Placed 3D texture UAV.
+        let addr3d = 0x0000_6A00_2000_0000u64;
+        let mut res3d = [0u32; 14];
+        res3d[0] = 4; // TEXTURE3D
+        res3d[4] = 32;
+        res3d[6] = 32;
+        res3d[7] = (3 << 16) | 16; // 3 mips, depth 16
+        res3d[8] = 10; // R16G16B16A16_FLOAT
+        res3d[9] = 1;
+        let mut desc3d = [0u32; 16];
+        desc3d[0] = 10;
+        desc3d[1] = D3D12_UAV_DIMENSION_TEXTURE3D.0 as u32;
+        desc3d[2] = 1; // MipSlice
+        desc3d[3] = 2; // FirstWSlice
+        desc3d[4] = 4; // WSize
+        desc3d[10] = addr3d as u32;
+        desc3d[11] = (addr3d >> 32) as u32;
+
+        let uav3d = placed_uav_desc(&res3d, &desc3d).expect("valid 3D placed UAV desc");
+        assert_eq!(uav3d.Format, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        assert_eq!(uav3d.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE3D);
+        // SAFETY: Texture3D union member matches ViewDimension.
+        let t3d = unsafe { uav3d.Anonymous.Texture3D };
+        assert_eq!((t3d.MipSlice, t3d.FirstWSlice, t3d.WSize), (1, 2, 4));
+
+        // Infer 3D WSize across mip levels when ViewDimension == 0.
+        let mut desc3d_inferred = desc3d;
+        desc3d_inferred[1] = 0;
+        desc3d_inferred[3] = 0;
+        desc3d_inferred[4] = 0;
+        let inferred3d = placed_uav_desc(&res3d, &desc3d_inferred).expect("inferred 3D UAV desc");
+        assert_eq!(inferred3d.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE3D);
+        // SAFETY: Texture3D union member matches ViewDimension.
+        assert_eq!(unsafe { inferred3d.Anonymous.Texture3D }.WSize, 8);
+
+        let view3d = View::Placed(true, res3d, desc3d);
+        let resolved3d = placed_texture(&view3d).expect("placed 3D texture UAV must resolve");
+        match resolved3d {
+            View::Unordered(tex, 0, Some(words)) => {
+                assert_ne!(tex, 0);
+                assert!(crate::resource::is_resource(tex as crate::object::This));
+                assert!(crate::resource::made_for_views(tex as crate::object::This));
+                assert_eq!(uav_desc(&words).ViewDimension, D3D12_UAV_DIMENSION_TEXTURE3D);
+            }
+            other => panic!("expected View::Unordered for placed 3D UAV, got {other:?}"),
+        }
+
+        // Buffers, dimension mismatches, and null address return None.
+        let mut buf_res = [0u32; 14];
+        buf_res[0] = 1;
+        assert!(placed_uav_desc(&buf_res, &desc2d).is_none());
+        assert!(placed_uav_desc(&res2d, &desc3d).is_none());
+        assert!(placed_uav_desc(&res3d, &desc2d).is_none());
+        assert!(placed_texture(&View::Placed(true, buf_res, desc2d)).is_none());
+        let mut zero_addr = desc2d;
+        zero_addr[10] = 0;
+        zero_addr[11] = 0;
+        assert!(placed_texture(&View::Placed(true, res2d, zero_addr)).is_none());
+    }
+
+    #[test]
+    fn placed_3d_uav_infers_remaining_wsize_and_rejects_out_of_range_slices() {
+        let mut res3d = [0u32; 14];
+        res3d[0] = 4; // TEXTURE3D
+        res3d[4] = 16;
+        res3d[6] = 16;
+        res3d[7] = (3 << 16) | 8; // 3 mips, depth 8
+        res3d[8] = 10; // R16G16B16A16_FLOAT
+        res3d[9] = 1;
+
+        let mut base = [0u32; 16];
+        base[0] = 10;
+        base[2] = 1; // MipSlice = 1 -> mip_depth = 4
+
+        // ViewDimension == 0 preserves nonzero FirstWSlice and infers mip_depth - FirstWSlice.
+        let mut inferred_nonzero = base;
+        inferred_nonzero[1] = 0;
+        inferred_nonzero[3] = 2; // FirstWSlice
+        inferred_nonzero[4] = 0; // WSize omitted
+        let uav = placed_uav_desc(&res3d, &inferred_nonzero).expect("inferred 3D UAV with FirstWSlice=2");
+        assert_eq!(uav.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE3D);
+        // SAFETY: Texture3D union member matches ViewDimension.
+        let t3d = unsafe { uav.Anonymous.Texture3D };
+        assert_eq!((t3d.MipSlice, t3d.FirstWSlice, t3d.WSize), (1, 2, 2));
+
+        // Explicit TEXTURE3D with WSize == 0 or u32::MAX also infers remaining depth.
+        for &(first_w, w_size, expected_w) in &[(0, 0, 4), (2, 0, 2), (1, u32::MAX, 3)] {
+            let mut explicit = base;
+            explicit[1] = D3D12_UAV_DIMENSION_TEXTURE3D.0 as u32;
+            explicit[3] = first_w;
+            explicit[4] = w_size;
+            let uav = placed_uav_desc(&res3d, &explicit).expect("explicit 3D UAV should infer remaining depth");
+            // SAFETY: Texture3D union member matches ViewDimension.
+            let t3d = unsafe { uav.Anonymous.Texture3D };
+            assert_eq!((t3d.FirstWSlice, t3d.WSize), (first_w, expected_w));
+        }
+
+        // Out-of-range FirstWSlice or FirstWSlice + WSize > mip_depth are rejected for both modes.
+        for dim in [0, D3D12_UAV_DIMENSION_TEXTURE3D.0 as u32] {
+            let mut bad_first = base;
+            bad_first[1] = dim;
+            bad_first[3] = 4; // == mip_depth
+            bad_first[4] = 0;
+            assert!(placed_uav_desc(&res3d, &bad_first).is_none());
+
+            let mut bad_size = base;
+            bad_size[1] = dim;
+            bad_size[3] = 2;
+            bad_size[4] = 3; // 2 + 3 = 5 > mip_depth (4)
+            assert!(placed_uav_desc(&res3d, &bad_size).is_none());
+        }
     }
 }

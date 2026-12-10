@@ -307,7 +307,7 @@ fn plan(n: usize, get: impl Fn(usize) -> (usize, u64, u64, u64)) -> Option<Plan>
 /// If all entries are still behind the scatter's fence, `take_list()` signals
 /// saturation so `send()` falls back to the copy queue (in order, [`Order`])
 /// rather than retaining unbounded upload buffers.
-const MAX_KEPT_LISTS: usize = 8;
+const MAX_KEPT_LISTS: usize = 16;
 
 /// Host queues that can execute commands reading the fed heap:
 /// `crate::queues::GRAPHICS` (`0`) and `crate::queues::COMPUTE` (`1`, async compute).
