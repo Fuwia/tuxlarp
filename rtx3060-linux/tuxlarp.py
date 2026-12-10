@@ -2198,12 +2198,19 @@ class TuxlarpWindow(Adw.ApplicationWindow):
             env["LARP_DSTORAGE_STAGING_MB"] = "32"
             env["LARP_HOST_RAM_FLOOR_MB"] = "1536"
             env["LARP_TITLE_MEMORY"] = "title"
-            env["LARP_SUBRENDER_WORKERS"] = "6"
+            env["LARP_SUBRENDER_WORKERS"] = "4"
+            env["LARP_OPT_HEAP_SCATTER"] = "1"
             env["LARP_DESCRIPTOR_STRIPES"] = "1"
             env["LARP_COPY_MEMO"] = "1"
             env["LARP_TEXTURE_AT_CACHE"] = "1"
         else:
-            for k in ("LARP_EVEN_PACING", "LARP_COPY_MEMO", "LARP_TEXTURE_AT_CACHE", "LARP_DESCRIPTOR_STRIPES"):
+            for k in (
+                "LARP_EVEN_PACING",
+                "LARP_OPT_HEAP_SCATTER",
+                "LARP_COPY_MEMO",
+                "LARP_TEXTURE_AT_CACHE",
+                "LARP_DESCRIPTOR_STRIPES",
+            ):
                 env.pop(k, None)
 
         env["LARP_PREP_PROFILE"] = "1" if self.sw_prof.get_active() else "0"
