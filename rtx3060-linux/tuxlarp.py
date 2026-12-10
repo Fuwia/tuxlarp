@@ -2140,6 +2140,9 @@ class TuxlarpWindow(Adw.ApplicationWindow):
 
     def build_launch_env(self, rt: pathlib.Path, proton: pathlib.Path) -> dict[str, str]:
         env = os.environ.copy()
+        # Never inherit a build-time XDG_CACHE_HOME override (would bypass ~/.cache/larp).
+        if env.get("XDG_CACHE_HOME") and pathlib.Path(env["XDG_CACHE_HOME"]).name == "build-cache":
+            env.pop("XDG_CACHE_HOME", None)
         env.update(parse_env_file(SCRIPT_DIR / "profile-rtx3060-16gb.env"))
 
         # Keep settings.ini & F10 unlocked in linux/run.sh
